@@ -5,6 +5,7 @@ const User = require("../models/user");
 const logger = require("../helper/logger");
 const { requireAuth, requireAdmin, signToken, setAuthCookie, clearAuthCookie } = require("../helper/authMiddleware");
 const { authLimiter } = require("../helper/rateLimit");
+const { isValidCountry, isValidLanguage } = require("../helper/globalNews");
 
 const router = express.Router();
 const BCRYPT_ROUNDS = 10;
@@ -165,6 +166,32 @@ router.delete("/account", requireAuth, authLimiter, async (req, res) => {
   } catch (error) {
     logError("account_delete_failed", error);
     return res.status(500).json({ error: "Unable to delete the account." });
+  }
+});
+
+const MAX_REGIONS = 10;
+
+// News preferences: one language and up to MAX_REGIONS regions ("world" = Global).
+router.put("/preferences", requireAuth, async (req, res) => {
+  const { language, regions, onboarded } = req.body || {};
+  if (typeof language !== "string" || language === "all" || !isValidLanguage(language)) {
+    return res.status(400).json({ error: "Choose a supported language." });
+  }
+  const uniqueRegions = Array.isArray(regions) ? [...new Set(regions)] : [];
+  if (uniqueRegions.length === 0 || uniqueRegions.length > MAX_REGIONS || !uniqueRegions.every((region) => typeof region === "string" && isValidCountry(region))) {
+    return res.status(400).json({ error: `Choose between 1 and ${MAX_REGIONS} supported regions.` });
+  }
+  try {
+    const user = await User.findByIdAndUpdate(
+      req.authUser.userId,
+      { $set: { preferences: { language, regions: uniqueRegions, onboarded: onboarded !== false } } },
+      { new: true },
+    ).select("preferences").lean();
+    if (!user) return res.status(404).json({ error: "User not found." });
+    return res.status(200).json({ preferences: user.preferences });
+  } catch (error) {
+    logError("preferences_update_failed", error);
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 

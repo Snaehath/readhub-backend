@@ -30,6 +30,13 @@ const UserSchema = new mongoose.Schema(
     bookmarks_us: [{ type: mongoose.Schema.Types.ObjectId, ref: "News" }],
     bookmarks_in: [{ type: mongoose.Schema.Types.ObjectId, ref: "NewsIn" }],
     role: { type: String, enum: ["user", "admin"], default: "user" },
+    // News personalisation. `onboarded` records that the user saw (or skipped)
+    // the first-run preferences prompt, so it is shown only once.
+    preferences: {
+      language: { type: String, default: "en" },
+      regions: { type: [String], default: ["world"] },
+      onboarded: { type: Boolean, default: false },
+    },
     // Chat sessions are capped by the chat route (sessions and messages per session).
     sessions: [ChatSessionSchema],
   },
