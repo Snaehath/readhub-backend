@@ -1,24 +1,36 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const httpClient = require("../helper/httpClient");
 const { geminiTools, openAiTools } = require("../helper/aiTools");
-const { SYSTEM_PROMPT } = require("../helper/aiPrompts");
+const { CHAT_SYSTEM_PROMPT } = require("../helper/aiPrompts");
 const logger = require("../helper/logger");
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
-const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || process.env.OPEN_ROUTER;
-const GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
-const NVIDIA_CHAT_MODEL = process.env.NVIDIA_CHAT_MODEL || "openai/gpt-oss-20b";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
+const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY?.trim();
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY?.trim();
+// Google retires model IDs regularly; override with a comma-separated GEMINI_MODELS.
+const GEMINI_MODELS = (process.env.GEMINI_MODELS || "gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+  .split(",").map((model) => model.trim()).filter(Boolean);
+// NIM's catalog changes often and keys differ in model access, so it is only
+// used when a model is configured explicitly.
+const NVIDIA_CHAT_MODEL = process.env.NVIDIA_CHAT_MODEL?.trim();
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || "openrouter/free";
+const REQUEST_TIMEOUT_MS = 30000;
+// Reasoning models (e.g. gpt-oss) spend part of this budget on hidden reasoning,
+// so a small cap can leave the visible answer empty.
+const DEFAULT_MAX_TOKENS = 4096;
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_CHARS = 2500;
 
+const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
+
+// Collapse stored chat messages into alternating user/assistant turns that every
+// provider accepts, starting with a user turn.
 function normalizeHistory(history = []) {
   const normalized = [];
   for (const item of Array.isArray(history) ? history : []) {
-    if (!item || typeof item.message !== "string") continue;
+    if (!item || typeof item.message !== "string" || !item.message.trim()) continue;
     const role = item.sender === "user" ? "user" : "assistant";
-    const content = item.message.slice(-MAX_HISTORY_CHARS);
+    const content = item.message.slice(0, MAX_HISTORY_CHARS);
     const previous = normalized[normalized.length - 1];
     if (previous?.role === role) {
       previous.content = `${previous.content}\n${content}`.slice(-MAX_HISTORY_CHARS);
@@ -26,157 +38,146 @@ function normalizeHistory(history = []) {
       normalized.push({ role, content });
     }
   }
-  return normalized.slice(-MAX_HISTORY_MESSAGES);
+  const recent = normalized.slice(-MAX_HISTORY_MESSAGES);
+  while (recent[0]?.role === "assistant") recent.shift();
+  // The new prompt is a user turn, so the history must end on an assistant turn.
+  if (recent[recent.length - 1]?.role === "user") recent.pop();
+  return recent;
 }
 
-function validateToolCall(name, args) {
-  if (name === "research_news_topic" && typeof args?.query === "string") {
-    return { functionName: name, args: { query: args.query.trim().slice(0, 200) } };
+function toToolCall(name, args) {
+  if (name === "research_news_topic" && typeof args?.query === "string" && args.query.trim()) {
+    return { type: "tool_call", functionName: name, args: { query: args.query.trim().slice(0, 200) } };
   }
-  if (name === "recommend_books" && typeof args?.interest === "string") {
-    return { functionName: name, args: { interest: args.interest.trim().slice(0, 120) } };
+  if (name === "recommend_books" && typeof args?.interest === "string" && args.interest.trim()) {
+    return { type: "tool_call", functionName: name, args: { interest: args.interest.trim().slice(0, 120) } };
   }
   throw new Error("Provider returned an unsupported tool call.");
 }
 
-function toToolResult(name, args) {
-  const call = validateToolCall(name, args);
-  return { type: "tool_call", ...call };
-}
-
-async function chatWithGemini(modelName, userPrompt, history, allowTools, jsonMode, signal) {
+async function chatWithGemini(modelName, request) {
+  const { prompt, history, allowTools, jsonMode, system, signal, maxTokens, timeoutMs } = request;
+  // Gemini 3 models are tuned for the default temperature; only cap output size.
   const modelConfig = {
     model: modelName,
-    systemInstruction: SYSTEM_PROMPT,
+    systemInstruction: system,
+    generationConfig: {
+      maxOutputTokens: maxTokens,
+      ...(jsonMode ? { responseMimeType: "application/json" } : {}),
+    },
+    ...(allowTools ? { tools: [geminiTools] } : {}),
   };
-  if (allowTools) modelConfig.tools = [geminiTools];
-  if (jsonMode) modelConfig.generationConfig = { responseMimeType: "application/json" };
-
-  const model = genAI.getGenerativeModel(modelConfig, { timeout: 30000 });
-  const formattedHistory = normalizeHistory(history).map((message) => ({
-    role: message.role === "user" ? "user" : "model",
-    parts: [{ text: message.content }],
-  }));
-  const chat = model.startChat({ history: formattedHistory });
-  const result = await chat.sendMessage(userPrompt, { signal });
-  const response = result.response;
+  const model = genAI.getGenerativeModel(modelConfig, { timeout: timeoutMs });
+  const chat = model.startChat({
+    history: history.map((message) => ({
+      role: message.role === "user" ? "user" : "model",
+      parts: [{ text: message.content }],
+    })),
+  });
+  const { response } = await chat.sendMessage(prompt, { signal });
   const call = response.functionCalls()?.[0];
-  if (call) return toToolResult(call.name, call.args);
+  if (call) return toToolCall(call.name, call.args);
 
   const text = response.text();
-  if (typeof text !== "string" || !text.trim()) {
-    throw new Error("Gemini returned an empty response.");
-  }
+  if (typeof text !== "string" || !text.trim()) throw new Error("Gemini returned an empty response.");
   return { type: "text", text };
 }
 
-function parseOpenAiToolCall(call) {
-  let args;
-  try {
-    args = JSON.parse(call.function.arguments || "{}");
-  } catch (_error) {
-    throw new Error("Provider returned malformed tool arguments.");
-  }
-  return toToolResult(call.function.name, args);
-}
-
-async function chatWithOpenAiCompatibleProvider({ provider, endpoint, key, model, userPrompt, history, allowTools, jsonMode, signal }) {
-  const messages = [
-    { role: "system", content: SYSTEM_PROMPT },
-    ...normalizeHistory(history),
-    { role: "user", content: userPrompt },
-  ];
+async function chatWithOpenAiCompatible({ provider, endpoint, key, model, extraHeaders }, request) {
+  const { prompt, history, allowTools, jsonMode, system, signal, maxTokens, timeoutMs } = request;
   const payload = {
     model,
-    messages,
-    max_tokens: 1200,
+    messages: [{ role: "system", content: system }, ...history, { role: "user", content: prompt }],
+    max_tokens: maxTokens,
     temperature: 0.3,
     stream: false,
+    ...(allowTools ? { tools: openAiTools, tool_choice: "auto", parallel_tool_calls: false } : {}),
+    ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
   };
-  if (allowTools) {
-    payload.tools = openAiTools;
-    payload.tool_choice = "auto";
-    payload.parallel_tool_calls = false;
-  }
-  if (jsonMode) payload.response_format = { type: "json_object" };
 
   const response = await httpClient.post(endpoint, payload, {
-    headers: {
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/json",
-    },
-    timeout: 30000,
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...extraHeaders },
+    timeout: timeoutMs,
     signal,
   });
   const message = response.data?.choices?.[0]?.message;
-  if (!message) throw new Error(`${provider} returned an empty response.`);
-  if (message.tool_calls?.length) return parseOpenAiToolCall(message.tool_calls[0]);
-  if (typeof message.content !== "string" || !message.content.trim()) {
+  const toolCall = message?.tool_calls?.[0];
+  if (toolCall) {
+    let args;
+    try {
+      args = JSON.parse(toolCall.function?.arguments || "{}");
+    } catch (_error) {
+      throw new Error(`${provider} returned malformed tool arguments.`);
+    }
+    return toToolCall(toolCall.function?.name, args);
+  }
+  if (typeof message?.content !== "string" || !message.content.trim()) {
     throw new Error(`${provider} returned an empty response.`);
   }
   return { type: "text", text: message.content };
 }
 
-async function chatWithNvidia(userPrompt, history, allowTools, jsonMode, signal) {
-  return chatWithOpenAiCompatibleProvider({
-    provider: "NVIDIA NIM",
-    endpoint: "https://integrate.api.nvidia.com/v1/chat/completions",
-    key: NVIDIA_API_KEY,
-    model: NVIDIA_CHAT_MODEL,
-    userPrompt,
-    history,
-    allowTools,
-    jsonMode,
-    signal,
-  });
-}
+const providers = [
+  ...(genAI
+    ? GEMINI_MODELS.map((model) => ({ name: "Gemini", model, run: (request) => chatWithGemini(model, request) }))
+    : []),
+  ...(NVIDIA_API_KEY && NVIDIA_CHAT_MODEL
+    ? [{
+        name: "NVIDIA NIM",
+        model: NVIDIA_CHAT_MODEL,
+        run: (request) => chatWithOpenAiCompatible({
+          provider: "NVIDIA NIM",
+          endpoint: "https://integrate.api.nvidia.com/v1/chat/completions",
+          key: NVIDIA_API_KEY,
+          model: NVIDIA_CHAT_MODEL,
+        }, request),
+      }]
+    : []),
+  ...(OPENROUTER_API_KEY
+    ? [{
+        name: "OpenRouter",
+        model: OPENROUTER_MODEL,
+        run: (request) => chatWithOpenAiCompatible({
+          provider: "OpenRouter",
+          endpoint: "https://openrouter.ai/api/v1/chat/completions",
+          key: OPENROUTER_API_KEY,
+          model: OPENROUTER_MODEL,
+          extraHeaders: { "X-Title": "ReadHub" },
+        }, request),
+      }]
+    : []),
+];
 
-async function chatWithOpenRouter(userPrompt, history, allowTools, jsonMode, signal) {
-  return chatWithOpenAiCompatibleProvider({
-    provider: "OpenRouter",
-    endpoint: "https://openrouter.ai/api/v1/chat/completions",
-    key: OPENROUTER_API_KEY,
-    model: OPENROUTER_MODEL,
-    userPrompt,
-    history,
-    allowTools,
-    jsonMode,
-    signal,
-  });
-}
-
-function providerCode(error) {
-  return error.response?.status || error.code || error.name || "unknown";
-}
-
-async function agenticChat(userPrompt, history = [], options = {}) {
-  const allowTools = options.tools !== false;
-  const jsonMode = options.jsonMode === true;
-  const providers = [];
-
-  if (process.env.GEMINI_API_KEY?.trim()) {
-    for (const model of GEMINI_MODELS) {
-      providers.push({ name: "Gemini", model, run: () => chatWithGemini(model, userPrompt, history, allowTools, jsonMode, options.signal) });
-    }
-  }
-  if (NVIDIA_API_KEY?.trim()) {
-    providers.push({ name: "NVIDIA NIM", model: NVIDIA_CHAT_MODEL, run: () => chatWithNvidia(userPrompt, history, allowTools, jsonMode, options.signal) });
-  }
-  if (OPENROUTER_API_KEY?.trim()) {
-    providers.push({ name: "OpenRouter", model: OPENROUTER_MODEL, run: () => chatWithOpenRouter(userPrompt, history, allowTools, jsonMode, options.signal) });
-  }
-
-  if (providers.length === 0) {
-    throw new Error("No text-generation provider is configured.");
-  }
+/**
+ * Run one model turn, failing over across configured providers in order.
+ * Returns { type: "text", text } or { type: "tool_call", functionName, args }.
+ *
+ * @param {string} prompt
+ * @param {Array<{sender: string, message: string}>} history stored chat messages
+ * @param {{ tools?: boolean, jsonMode?: boolean, system?: string, signal?: AbortSignal, maxTokens?: number, providerTimeoutMs?: number }} options
+ *   providerTimeoutMs caps each provider attempt so a hung provider cannot use up
+ *   the caller's whole deadline (pass an AbortSignal for the overall deadline).
+ */
+async function agenticChat(prompt, history = [], options = {}) {
+  if (providers.length === 0) throw new Error("No text-generation provider is configured.");
+  const request = {
+    prompt,
+    history: normalizeHistory(history),
+    allowTools: options.tools !== false,
+    jsonMode: options.jsonMode === true,
+    system: options.system || CHAT_SYSTEM_PROMPT(),
+    signal: options.signal,
+    maxTokens: options.maxTokens || DEFAULT_MAX_TOKENS,
+    timeoutMs: Math.min(options.providerTimeoutMs || REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS),
+  };
 
   const failures = [];
   for (const provider of providers) {
     try {
-      return await provider.run();
+      return await provider.run(request);
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      const code = providerCode(error);
+      const code = error.response?.status || error.status || error.code || error.name || "unknown";
       failures.push(`${provider.name}/${provider.model}:${code}`);
       logger.warn("ai_provider_failed", { provider: provider.name, model: provider.model, code });
     }
@@ -187,4 +188,11 @@ async function agenticChat(userPrompt, history = [], options = {}) {
   throw error;
 }
 
-module.exports = { agenticChat };
+/** Parse a JSON object from model output, tolerating Markdown fences or preambles. */
+function parseJsonObject(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  return JSON.parse(start >= 0 && end > start ? text.slice(start, end + 1) : text);
+}
+
+module.exports = { agenticChat, parseJsonObject, normalizeHistory };

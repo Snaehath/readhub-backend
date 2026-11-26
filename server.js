@@ -20,14 +20,13 @@ if (Buffer.byteLength(process.env.JWT_SECRET, "utf8") < 32) {
 if (process.env.NEWS_INGESTION_CRON_SECRET && Buffer.byteLength(process.env.NEWS_INGESTION_CRON_SECRET, "utf8") < 32) {
   throw new Error("NEWS_INGESTION_CRON_SECRET must be at least 32 bytes long when configured.");
 }
-const hasAiProvider = [
-  process.env.GEMINI_API_KEY,
-  process.env.NVIDIA_API_KEY,
-  process.env.OPENROUTER_API_KEY,
-  process.env.OPEN_ROUTER,
-].some((key) => key?.trim());
+const hasAiProvider = Boolean(
+  process.env.GEMINI_API_KEY?.trim()
+  || process.env.OPENROUTER_API_KEY?.trim()
+  || (process.env.NVIDIA_API_KEY?.trim() && process.env.NVIDIA_CHAT_MODEL?.trim()),
+);
 if (!hasAiProvider) {
-  throw new Error("Configure at least one AI provider key: GEMINI_API_KEY, NVIDIA_API_KEY, or OPENROUTER_API_KEY.");
+  throw new Error("Configure an AI provider: GEMINI_API_KEY, OPENROUTER_API_KEY, or NVIDIA_API_KEY with NVIDIA_CHAT_MODEL.");
 }
 
 const port = Number(process.env.PORT || 5000);
@@ -40,6 +39,7 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
 const { apiLimiter } = require("./helper/rateLimit");
+const { AUTH_COOKIE } = require("./helper/authMiddleware");
 const logger = require("./helper/logger");
 
 const newsRoutes = require("./routes/news");
@@ -92,23 +92,39 @@ app.use((req, _res, next) => {
   }
   next();
 });
-app.use("/api", (req, _res, next) => {
-  if (!req.headers.authorization && req.cookies?.readhub_token) {
-    req.headers.authorization = `Bearer ${req.cookies.readhub_token}`;
+const isDevelopment = process.env.NODE_ENV !== "production";
+const isLocalOrigin = (origin) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+
+// A request proxied by the ReadHub frontend (Next.js rewrite) carries the page's
+// Origin plus X-Forwarded-Host for the host the browser actually used. When they
+// match, the request came from our own site on whatever domain or port it runs
+// (preview deploys, LAN IPs, a different dev port). A malicious site cannot
+// forge this: its Origin differs, and a browser cannot add X-Forwarded-Host
+// without a CORS preflight, which is rejected for unknown origins.
+function isSameSiteProxied(req, origin) {
+  const forwardedHost = req.get("x-forwarded-host")?.split(",")[0].trim().toLowerCase();
+  if (!forwardedHost) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === forwardedHost;
+  } catch {
+    return false;
   }
-  next();
-});
+}
+
+const isTrustedOrigin = (req, origin) =>
+  allowedOrigins.has(origin) || isSameSiteProxied(req, origin) || (isDevelopment && isLocalOrigin(origin));
+
+// CSRF defence for cookie auth: mutations must come from a trusted origin.
 app.use("/api", (req, res, next) => {
   const isMutation = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+  if (!isMutation) return next();
   const origin = req.get("origin");
-  if (isMutation && ((origin && !allowedOrigins.has(origin)) || (req.cookies?.readhub_token && !origin))) {
-    return res.status(403).json({ error: "Request origin is not allowed." });
+  if ((origin && !isTrustedOrigin(req, origin)) || (!origin && req.cookies?.[AUTH_COOKIE])) {
+    logger.warn("request_origin_rejected", { origin: origin || null, forwardedHost: req.get("x-forwarded-host") || null, path: req.path });
+    return res.status(403).json({ error: "This site isn't allowed to make that request. If you run ReadHub on a custom domain, add it to FRONTEND_ORIGINS on the backend." });
   }
   return next();
 });
-const path = require("path");
-app.use(express.static(path.join(__dirname, "public")));
-
 app.get("/health/live", (_req, res) => {
   res.status(200).json({ status: "ok" });
 });
@@ -126,10 +142,6 @@ app.use("/api/user", userRoutes);
 app.use("/api/ai", chatBotRoute);
 app.use("/api/ai-hub/news", aiReporterRoutes);
 
-app.post("/api/ping", (_req, res) => {
-  res.status(200).json({ message: "Success" });
-});
-
 app.use((_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
@@ -141,7 +153,8 @@ app.use((err, _req, res, _next) => {
   if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
     return res.status(400).json({ error: "Request body must contain valid JSON." });
   }
-  logger.error("unhandled_request_error", { errorType: err.name || "Error" });
+  logger.error("unhandled_request_error", { errorType: err.name || "Error", code: err.code || null });
+  if (res.headersSent) return res.end();
   return res.status(500).json({ error: "Internal server error." });
 });
 

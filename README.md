@@ -1,12 +1,12 @@
 # ReadHub Backend
 
-The Express API for ReadHub. It stores US and India news coverage, serves the book catalog, handles account and chat APIs, and generates source-linked AI reports.
+The Express API for ReadHub. It serves a live global news feed, retains saved US and India coverage for AI features, serves the book catalog, and handles account, chat, and report APIs.
 
 ---
 
 ## Main capabilities
 
-- News ingestion and keyword search across saved US and India articles.
+- Live global news metadata search through GDELT, plus ingestion and keyword search across saved US and India articles used by AI features.
 - AI assistant and article analysis with provider failover.
 - AI reports built from saved reporting, with inline citations and links to their sources.
 - Cookie-based authentication, chat history, books, health checks, and account lifecycle endpoints.
@@ -17,43 +17,36 @@ Admins can generate one-off reports from saved US and India news coverage in the
 
 News refresh and report generation are manual for now. Admins refresh headlines and request reports on demand; no scheduler is configured in this repository. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
 
----
+### Global news feed
 
-## 🚀 Core Pillar Features
-
-- **Intelligent Hub**: Provides news summaries, in-depth investigations, and cross-referenced reports.
+`GET /api/news/world/pagination` and `GET /api/news/search/world` serve a live global feed from the GDELT DOC API (no key), with GNews as a budgeted fallback. GDELT is slow (often 10–30 s) and strictly rate-limited (one request per ~5 s, sometimes answered with a plain-text 200), so `helper/globalNews.js` never makes visitors wait on it when avoidable: results are cached in memory and in MongoDB (`feedcaches`, stale-while-revalidate: fresh for 10 minutes, then served stale up to 24 hours while a refresh runs in the background on the next request), all GDELT calls are queued 6 s apart, identical concurrent requests share one call, and a 429 triggers a 2-minute cooldown. Nothing runs on a timer (to stay within Render and MongoDB free tiers): feeds are fetched on demand, only plain feeds are persisted (searches stay in memory), and cached feeds expire after a day. Pages are fetched in batches (75 articles first, 250 when someone pages further) because GDELT has no offset pagination; responses include `hasMore`. Only a visitor waiting on an empty cache may use the GNews fallback, so background refreshes never spend the GNews quota. US and India English feeds paginate directly from the saved MongoDB collections.
 
 ---
 
-## 📂 Project Structure
+## Project structure
 
 ```text
 backend/
-├── helper/              # Business logic & Utility functions
-│   ├── aiTools.js       # Structured tools for agentic reasoning
-│   ├── eventPipeline.js # SSE emission & event management
-│   ├── scraperAgent.js  # News article scraping
-│   ├── newsSearch.js    # Keyword-based news retrieval
-│   └── ...              # Auth & Utils
-├── models/              # Mongoose Data Schemas
-│   ├── aiClient.js      # Unified Multi-Provider Agent (Gemini + OpenRouter)
-│   ├── user.js          # Users and multi-session investigative memory
-│   └── ...              # News, books, and AI report models
-├── routes/              # Express API Endpoints
-│   ├── chatbot.js       # SSE-driven streaming hub and session management
-│   └── ...              # News, books, user, and report endpoints
+├── helper/
+│   ├── aiPrompts.js      # System prompts and prompt builders for every model call
+│   ├── aiTools.js        # Tool schema (single source, converted for Gemini/OpenAI)
+│   ├── researchAgent.js  # Chat agent loop: tool rounds, evidence, citations
+│   ├── chatTools.js      # Tool implementations (news archive, book catalog)
+│   ├── newsSearch.js     # Keyword search with stopwords and relevance ranking
+│   ├── articleText.js    # Full-text loading with scrape-on-demand caching
+│   ├── scraperAgent.js   # SSRF-safe article fetcher and text extractor
+│   ├── eventPipeline.js  # Server-Sent Events writer for the chat stream
+│   ├── authMiddleware.js # JWT cookie auth, requireAuth/requireAdmin
+│   └── rateLimit.js      # Per-IP and per-user limits
+├── models/               # Mongoose schemas and the multi-provider AI client
+├── routes/               # news, books, user, chatbot (/api/ai), aiReporter (/api/ai-hub/news)
+├── tests/                # node:test unit tests
+└── scrapeNewsContent.js  # Maintenance job: npm run scrape:content
 ```
 
----
+## Tech stack
 
-## 🛠️ Tech Stack
-
-- **Runtime**: [Node.js](https://nodejs.org/)
-- **Framework**: [Express.js](https://expressjs.com/)
-- **Database**: [MongoDB](https://www.mongodb.com/)
-- **AI Engine**: [Google Gemini](https://ai.google.dev/) & [OpenRouter (Gemma)](https://openrouter.ai/)
-- **AI failover**: Gemini 3.1 Flash-Lite → Gemini 2.5 Flash-Lite → NVIDIA NIM → OpenRouter
-- **Scraping**: [Cheerio](https://cheerio.js.org/) & [Axios](https://axios-http.com/)
+Node.js, Express 5, MongoDB/Mongoose, Cheerio, Axios. Text generation fails over across Gemini → NVIDIA NIM (optional) → OpenRouter.
 
 ---
 
@@ -73,11 +66,28 @@ backend/
    ```
 
 3. **Environment Variables**:
-   Copy `.env.example` to `.env`. `MONGO_URI`, a `JWT_SECRET` of at least 32 bytes, and at least one of `GEMINI_API_KEY`, `NVIDIA_API_KEY`, or `OPENROUTER_API_KEY` are required. Set `FRONTEND_ORIGINS` to the exact deployed frontend origin(s), separated by commas. Set provider model overrides only when needed. Keep `.env` private; it is excluded by `.gitignore`.
+   Copy `.env.example` to `.env`. `MONGO_URI`, a `JWT_SECRET` of at least 32 bytes, and at least one of `GEMINI_API_KEY`, `NVIDIA_API_KEY`, or `OPENROUTER_API_KEY` are required. Optionally set `FRONTEND_ORIGINS` to extra frontend origins, separated by commas (requests through the frontend proxy are accepted automatically). Set provider model overrides only when needed. Keep `.env` private; it is excluded by `.gitignore`.
 
-Text generation tries Gemini `gemini-3.1-flash-lite`, then `gemini-2.5-flash-lite`, then NVIDIA NIM (`openai/gpt-oss-20b` by default), and finally OpenRouter (`openrouter/free` by default). The 2.5 Flash-Lite API may be restricted for projects that have not previously used the 2.5 family; the fallback chain will continue if Google rejects it. News research uses keyword retrieval against saved articles.
+Text generation tries the Gemini models in `GEMINI_MODELS` (default `gemini-3.5-flash-lite,gemini-3.1-flash-lite`), then NVIDIA NIM when both `NVIDIA_API_KEY` and `NVIDIA_CHAT_MODEL` are set, and finally OpenRouter (`openrouter/free` by default). Google retires model IDs regularly; when a model returns 404, update `GEMINI_MODELS` rather than code. News research uses ranked keyword retrieval against saved articles.
 
-Authentication uses a short-lived HttpOnly cookie. The frontend should call the backend through its `/api` proxy so the cookie remains first-party. In production, configure the frontend's server-side `BACKEND_API_URL` and this backend's `FRONTEND_ORIGINS`.
+The chat assistant runs up to two tool rounds (news archive, book catalog), merges results into one evidence list with stable citation numbers, then answers without tools. Chat is limited to 30 messages and article analysis to 15 requests per user per 15 minutes; each user keeps at most 30 sessions of 60 messages.
+
+Authentication uses a short-lived HttpOnly cookie. The frontend should call the backend through its `/api` proxy so the cookie remains first-party. In production, configure the frontend's server-side `BACKEND_API_URL`.
+
+State-changing requests are CSRF-checked by `Origin`. A request is accepted when its origin is in `FRONTEND_ORIGINS` (or the built-in production/localhost list), when it arrives through the frontend proxy with a matching `X-Forwarded-Host` (this covers preview deploys, LAN IPs, and other ports automatically), or, outside production, from any `localhost` port. Rejections are logged as `request_origin_rejected` with the origin, so a blocked custom domain is easy to diagnose.
+
+### Ask AI and Forecast
+
+`POST /api/ai/chat` (explain) and `POST /api/ai/futureNews` (forecast) accept a saved article (`{ id, selectedCountry }`) or a live global-feed article (`{ article: { title, url, ... } }`). The server loads the article's full text (scraping the publisher once and caching it on saved articles, since NewsAPI/GNews store only truncated text), then:
+
+- Explain returns Markdown with What happened / Background / Why it matters / Open questions.
+- Forecast returns structured JSON: outlook, a 6-month / 1-year / 3-year timeline, three scenarios with likelihood and drivers, signals to watch, and assumptions.
+
+Results are cached per article for 24 hours (`articleinsights` collection, TTL index); cache hits are instant and do not count against the 15-per-15-minutes limit. Each request has an 8 s article-fetch budget, a 12 s per-provider AI timeout, and a 30 s overall deadline, and is cancelled if the client disconnects. Responses include `basis: "full_text" | "summary_only"` so the UI can say when only the headline was available.
+
+### AI report personas
+
+Reports are written by named AI desk personas (`helper/reporterPersonas.js`): Atlas (world & politics), Ledger (business), Orbit (science & tech), Pulse (health), Sideline (sports), Marquee (culture), and Dispatch for the daily edition. The persona is chosen from the source articles' categories and sets tone and editorial emphasis only. Personas are always disclosed as AI in the byline, never presented as human journalists, and are instructed never to claim interviews, travel, or personal experience. Add a persona by appending to `PERSONAS` with its categories and style guide.
 
 4. **Run the application**:
    - `npm run dev` for local development with hot reload.
@@ -88,7 +98,8 @@ Authentication uses a short-lived HttpOnly cookie. The frontend should call the 
 - Chat messages, source references, likes, and bookmarks are stored in the user's MongoDB record until the user clears chat history or deletes their account.
 - `DELETE /api/user/account` requires the current password. It permanently deletes the user record, including chat history and saved preferences, and clears the authentication cookie.
 - There is no automatic chat-history expiration configured. MongoDB/provider backups can retain deleted records according to the retention policy configured for that database; set and document that policy in the hosting account.
-- News records are pruned to the latest 50 records in the ingestion flow. Scraped article text may be cached in those records.
+- News records are pruned to the latest 50 per region during ingestion. Scraped article text is cached in those records.
+- Chat history is capped at 30 sessions per user and 60 messages per session; older entries are dropped.
 
 ## Operations and deployment checklist
 
@@ -97,8 +108,8 @@ Authentication uses a short-lived HttpOnly cookie. The frontend should call the 
 - `/health/live` checks the process and `/health/ready` checks MongoDB connectivity. Add external uptime monitoring against readiness.
 - Provider calls have request timeouts and automatic provider failover. JSON logs include provider, model, failure code, and server lifecycle events without logging prompts or API keys.
 - API throttles currently use an in-process store. Configure a shared rate-limit store before scaling to multiple backend instances.
-- News ingestion accepts an admin request or a trusted scheduler sending `X-Cron-Secret`. News refresh and report generation are manual in the current deployment. `NEWS_INGESTION_CRON_SECRET` is only needed if you later configure an external scheduler; the GitHub Actions workflow has been removed for now.
-- Before release, verify frontend/backend origins, production secrets, DB connectivity and restore plan, AI failover, manual news refresh and report generation, account deletion, and health checks. Configure and verify a scheduler only if you re-enable automatic ingestion or daily editions. Review CI results and Dependabot alerts.
+- News ingestion accepts an admin request or a trusted scheduler sending `X-Cron-Secret`. News refresh and report generation are manual in the current deployment. `NEWS_INGESTION_CRON_SECRET` is only needed if you later configure an external scheduler; there are no GitHub Actions workflows in this repository.
+- Before release, verify frontend/backend origins, production secrets, DB connectivity and restore plan, AI failover, manual news refresh and report generation, account deletion, and health checks. Configure and verify a scheduler only if you re-enable automatic ingestion or daily editions. Run `npm test` and `npm run check` locally, and review Dependabot alerts.
 
 The server exposes `/health/live` for process liveness and `/health/ready` for MongoDB readiness. API requests are rate-limited in-process; use a shared limiter store before running multiple backend instances.
 

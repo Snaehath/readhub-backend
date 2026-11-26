@@ -1,54 +1,43 @@
-const EventEmitter = require('events');
+const HEARTBEAT_MS = 15000;
 
-class AgentEventPipeline extends EventEmitter {
+/** Writes Server-Sent Events for the chat stream and keeps idle proxies from closing it. */
+class AgentEventPipeline {
   constructor(res) {
-    super();
     this.res = res;
+    this.heartbeat = null;
   }
 
-  emitEvent(type, message, data = {}) {
-    if (this.res.destroyed || this.res.writableEnded) return;
-    const event = {
-      type,
-      message,
-      timestamp: new Date().toISOString(),
-      ...data
-    };
-    
-    // Format for Server-Sent Events
-    this.res.write(`data: ${JSON.stringify(event)}\n\n`);
+  get isOpen() {
+    return !this.res.destroyed && !this.res.writableEnded;
+  }
+
+  emit(type, message, data = {}) {
+    if (!this.isOpen) return;
+    this.res.write(`data: ${JSON.stringify({ type, message, timestamp: new Date().toISOString(), ...data })}\n\n`);
   }
 
   startHeartbeat() {
-    this.heartbeatInterval = setInterval(() => {
-      if (!this.res.destroyed && !this.res.writableEnded) this.res.write(': heartbeat\n\n'); // SSE Comment as heartbeat
-    }, 15000); // 15 seconds pulse
+    this.heartbeat = setInterval(() => {
+      if (this.isOpen) this.res.write(": heartbeat\n\n");
+    }, HEARTBEAT_MS);
   }
 
-  stopHeartbeat() {
-    if (this.heartbeatInterval) {
-      clearInterval(this.heartbeatInterval);
-    }
+  close() {
+    clearInterval(this.heartbeat);
+    this.heartbeat = null;
+    if (this.isOpen) this.res.end();
   }
 
   status(message) {
-    this.emitEvent('status', message);
+    this.emit("status", message);
   }
 
-  toolCall(toolName, args) {
-    this.emitEvent('tool_call', `Invoking ${toolName}`, { tool: toolName, args });
+  toolCall(tool, message, args) {
+    this.emit("tool_call", message, { tool, args });
   }
 
-  toolResult(toolName, resultSummary) {
-    this.emitEvent('tool_result', `Retrieved data from ${toolName}`, { tool: toolName, result: resultSummary });
-  }
-
-  llmStep(message) {
-    this.emitEvent('llm_step', message);
-  }
-
-  final(reply, thoughts, latency, sources = [], sessionId) {
-    this.emitEvent('final', 'Response ready', { reply, thoughts, latency, sources, sessionId });
+  toolResult(tool, message) {
+    this.emit("tool_result", message, { tool });
   }
 }
 

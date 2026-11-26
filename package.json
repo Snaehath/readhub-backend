@@ -6,7 +6,8 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test": "node --test",
-    "check": "node --check server.js && node --check routes/news.js && node --check routes/chatbot.js && node --check routes/user.js && node --check models/aiClient.js"
+    "check": "node -e \"const fs=require('fs'),cp=require('child_process');for(const d of ['.','helper','models','routes'])for(const f of fs.readdirSync(d))if(f.endsWith('.js'))cp.execFileSync(process.execPath,['--check',d+'/'+f],{stdio:'inherit'})\"",
+    "scrape:content": "node scrapeNewsContent.js"
   },
   "keywords": [],
   "author": "",

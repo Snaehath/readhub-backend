@@ -7,7 +7,14 @@ const aiNewsSchema = new mongoose.Schema({
   editionDate: { type: String },
   topic: { type: String },
   summary: { type: String },
-  authorName: { type: String, default: "ReadHub Intelligence" },
+  authorName: { type: String, default: "ReadHub AI" },
+  // AI writing persona that wrote the report (always disclosed as AI).
+  persona: {
+    id: String,
+    penName: String,
+    desk: String,
+    bio: String,
+  },
   category: { type: String, default: "Investigation" },
   hashtags: [{ type: String }],
   content: { type: String, required: true }, // The generated report
@@ -24,6 +31,7 @@ const aiNewsSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
+aiNewsSchema.index({ isCompleted: 1, createdAt: -1 });
 aiNewsSchema.index(
   { editionDate: 1 },
   { unique: true, partialFilterExpression: { reportType: "daily", editionDate: { $type: "string" } } },
