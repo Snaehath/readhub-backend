@@ -31,3 +31,14 @@ test("extractDescription prefers og:description, decodes entities, and skips stu
   const long = extractDescription(`<head><meta name="description" content="${"word ".repeat(100)}"></head>`);
   assert.ok(long.length <= 300 && long.endsWith("…"));
 });
+
+test("inferCategory tags clear headlines and leaves vague ones untagged", () => {
+  const { inferCategory } = require("../helper/newsCategory");
+  assert.equal(inferCategory("India beat Australia as cricket World Cup final nears", ""), "sports");
+  assert.equal(inferCategory("Central bank holds interest rates as inflation cools", ""), "business");
+  assert.equal(inferCategory("Parliament passes election reform after opposition walkout", ""), "politics");
+  assert.equal(inferCategory("NASA rocket launch delayed", ""), "science");
+  assert.equal(inferCategory("Hospital reports dengue outbreak", ""), "health");
+  assert.equal(inferCategory("He said it was a quiet day", ""), null, "'said' must not match 'ai'");
+  assert.equal(inferCategory("Local fair draws crowds", ""), null);
+});

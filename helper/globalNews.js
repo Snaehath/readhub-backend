@@ -3,6 +3,7 @@ const https = require("https");
 const httpClient = require("./httpClient");
 const FeedCache = require("../models/feedCache");
 const { fetchDescription } = require("./scraperAgent");
+const { inferCategory } = require("./newsCategory");
 const logger = require("./logger");
 
 // ---------------------------------------------------------------------------
@@ -365,7 +366,17 @@ async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } 
 
   const offset = (page - 1) * limit;
   const pageArticles = entry.articles.slice(offset, offset + limit);
-  if (entry.provider === "GDELT" && (await addDescriptions(pageArticles)) && !options.term) {
+  const described = entry.provider === "GDELT" && (await addDescriptions(pageArticles));
+  // Under "All", GDELT gives no topic; tag each story from its headline and summary.
+  if (!options.category) {
+    for (const article of pageArticles) {
+      if (article.category.length === 0 || article.category[0] === "general") {
+        // "general" when no topic is clear, matching the saved feeds' default.
+        article.category = [inferCategory(article.title, article.description) || "general"];
+      }
+    }
+  }
+  if (described && !options.term) {
     // Save the summaries with the cached feed so a restart doesn't refetch them.
     writeCache(cacheKey(options, entry.batchSize), entry);
   }
