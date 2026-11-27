@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const https = require("https");
 const httpClient = require("./httpClient");
 const FeedCache = require("../models/feedCache");
+const { fetchDescription } = require("./scraperAgent");
 const logger = require("./logger");
 
 // ---------------------------------------------------------------------------
@@ -224,6 +225,60 @@ async function fetchGnews({ term, category, freshness, sort, country, language }
   return articles.sort((a, b) => (sort === "oldest" ? 1 : -1) * (new Date(a.publishedAt) - new Date(b.publishedAt)));
 }
 
+// --- Descriptions -------------------------------------------------------------
+// GDELT's article list has no summary, so the publisher's own meta description
+// is read from each page's <head> - only for the articles actually being served,
+// a few at a time, with results remembered per URL (failures too, so a broken
+// site is not retried on every page view).
+
+const DESCRIPTION_CACHE_MAX = 3000;
+const DESCRIPTION_CONCURRENCY = 6;
+// A page waits at most this long; slower sites finish in the background and
+// show up on the next load.
+const DESCRIPTION_WAIT_MS = 4000;
+const descriptionCache = new Map();
+const descriptionInFlight = new Map();
+
+function describe(url) {
+  if (descriptionCache.has(url)) return Promise.resolve(descriptionCache.get(url));
+  if (descriptionInFlight.has(url)) return descriptionInFlight.get(url);
+  const promise = fetchDescription(url)
+    .then((description) => {
+      if (descriptionCache.size >= DESCRIPTION_CACHE_MAX) descriptionCache.delete(descriptionCache.keys().next().value);
+      descriptionCache.set(url, description);
+      return description;
+    })
+    .finally(() => descriptionInFlight.delete(url));
+  descriptionInFlight.set(url, promise);
+  return promise;
+}
+
+/** Fill missing descriptions in place. Resolves true if any were added before the wait budget ran out. */
+async function addDescriptions(articles) {
+  const missing = articles.filter((article) => !article.description && !descriptionCache.has(article.url));
+  // Apply what is already known first.
+  for (const article of articles) {
+    if (!article.description && descriptionCache.get(article.url)) article.description = descriptionCache.get(article.url);
+  }
+  if (missing.length === 0) return false;
+
+  let added = false;
+  const queue = [...missing];
+  const worker = async () => {
+    while (queue.length) {
+      const article = queue.shift();
+      const description = await describe(article.url);
+      if (description && !article.description) {
+        article.description = description;
+        added = true;
+      }
+    }
+  };
+  const work = Promise.all(Array.from({ length: Math.min(DESCRIPTION_CONCURRENCY, missing.length) }, worker));
+  await Promise.race([work, new Promise((resolve) => setTimeout(resolve, DESCRIPTION_WAIT_MS).unref())]);
+  return added;
+}
+
 // --- Two-level cache with single-flight refresh ----------------------------
 
 const memoryCache = new Map();
@@ -309,7 +364,13 @@ async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } 
   }
 
   const offset = (page - 1) * limit;
-  const articles = entry.articles.slice(offset, offset + limit);
+  const pageArticles = entry.articles.slice(offset, offset + limit);
+  if (entry.provider === "GDELT" && (await addDescriptions(pageArticles)) && !options.term) {
+    // Save the summaries with the cached feed so a restart doesn't refetch them.
+    writeCache(cacheKey(options, entry.batchSize), entry);
+  }
+  // Copies, so background description fetches can't change a response mid-send.
+  const articles = pageArticles.map((article) => ({ ...article }));
   // A full batch smaller than the maximum means more articles can be loaded.
   const hasMore = offset + limit < entry.articles.length || (entry.provider === "GDELT" && entry.articles.length >= entry.batchSize && entry.batchSize < LARGE_BATCH);
   return {

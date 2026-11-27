@@ -95,11 +95,39 @@ function extractArticleText(html) {
   return text.slice(0, MAX_TEXT_CHARS);
 }
 
+const BROWSER_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+// Enough for the <head> of virtually any news page.
+const HEAD_MAX_BYTES = 256 * 1024;
+
+/** Read a response stream until </head> (or the byte cap), then stop downloading. */
+function readHead(stream) {
+  return new Promise((resolve, reject) => {
+    let html = "";
+    let bytes = 0;
+    const finish = () => {
+      stream.destroy();
+      resolve(html);
+    };
+    stream.setEncoding("utf8");
+    stream.on("data", (chunk) => {
+      html += chunk;
+      bytes += Buffer.byteLength(chunk);
+      if (bytes >= HEAD_MAX_BYTES || /<\/head>/i.test(html)) finish();
+    });
+    stream.on("end", () => resolve(html));
+    stream.on("error", reject);
+  });
+}
+
 /**
- * Fetch a public web page and return its readable article text, or "" when the
- * page cannot be fetched or parsed. Every redirect hop is re-validated.
+ * Fetch a public HTML page, re-validating every redirect hop against private
+ * addresses. Returns the HTML (only up to </head> when headOnly), or "".
  */
-async function scrapeUrl(url, signal) {
+async function fetchHtml(url, { signal, timeout = 10000, headOnly = false, logEvent = "scrape_failed" } = {}) {
   let currentUrl = url;
   let hostname = "unknown";
   try {
@@ -114,32 +142,62 @@ async function scrapeUrl(url, signal) {
         validateStatus: (status) => status >= 200 && status < 400,
         maxContentLength: MAX_RESPONSE_BYTES,
         maxBodyLength: MAX_RESPONSE_BYTES,
-        responseType: "text",
-        timeout: 10000,
+        responseType: headOnly ? "stream" : "text",
+        timeout,
         signal,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9",
-        },
+        headers: BROWSER_HEADERS,
       });
 
       if (response.status >= 300) {
+        if (headOnly) response.data.destroy();
         const location = response.headers.location;
         if (!location) return "";
         currentUrl = new URL(location, request.url).href;
         continue;
       }
-      if (!/html/i.test(response.headers["content-type"] || "html")) return "";
-      return extractArticleText(response.data);
+      if (!/html/i.test(response.headers["content-type"] || "html")) {
+        if (headOnly) response.data.destroy();
+        return "";
+      }
+      return headOnly ? await readHead(response.data) : response.data;
     }
     return "";
   } catch (error) {
     if (!signal?.aborted) {
-      logger.warn("scrape_failed", { host: hostname, code: error.response?.status || error.code || error.name || "unknown" });
+      logger.warn(logEvent, { host: hostname, code: error.response?.status || error.code || error.name || "unknown" });
     }
     return "";
   }
 }
 
-module.exports = { scrapeUrl, createRequestOptions, isPublicAddress, extractArticleText };
+/** Fetch a public web page and return its readable article text, or "" on failure. */
+async function scrapeUrl(url, signal) {
+  const html = await fetchHtml(url, { signal });
+  return html ? extractArticleText(html) : "";
+}
+
+const DESCRIPTION_MAX_CHARS = 300;
+const decodeEntities = (text) => cheerio.load(`<p>${text}</p>`)("p").text();
+
+/** The publisher's own summary from <head> meta tags, or "". */
+function extractDescription(html) {
+  const $ = cheerio.load(html);
+  const content = [
+    'meta[property="og:description"]',
+    'meta[name="twitter:description"]',
+    'meta[name="description"]',
+  ]
+    .map((selector) => $(selector).attr("content"))
+    .find((value) => value && value.trim().length >= 30);
+  if (!content) return "";
+  const text = decodeEntities(content).replace(/\s+/g, " ").trim();
+  return text.length > DESCRIPTION_MAX_CHARS ? `${text.slice(0, DESCRIPTION_MAX_CHARS - 1).trimEnd()}…` : text;
+}
+
+/** Fetch only a page's <head> and return its meta description, or "". */
+async function fetchDescription(url, { signal, timeout = 5000 } = {}) {
+  const html = await fetchHtml(url, { signal, timeout, headOnly: true, logEvent: "description_fetch_failed" });
+  return html ? extractDescription(html) : "";
+}
+
+module.exports = { scrapeUrl, fetchDescription, createRequestOptions, isPublicAddress, extractArticleText, extractDescription };
