@@ -20,6 +20,9 @@ const logger = require("./logger");
 
 const FRESH_MS = 10 * 60 * 1000;
 const STALE_MS = 24 * 60 * 60 * 1000;
+// A manual refresh re-fetches only when the cached feed is at least this old,
+// so repeated clicks can't hammer GDELT.
+const MIN_REFRESH_MS = 2 * 60 * 1000;
 const GDELT_SPACING_MS = 6000;
 const GDELT_TIMEOUT_MS = 30000;
 const SMALL_BATCH = 75;
@@ -283,9 +286,9 @@ function refresh(options, batchSize, { allowFallback = false } = {}) {
 /**
  * Return one page of the global feed. Serves cached results immediately
  * (refreshing stale ones in the background) and only blocks on the provider
- * for a cold cache.
+ * for a cold cache, or when the user asked to refresh (forceRefresh).
  */
-async function getGlobalFeedPage(options, page, limit) {
+async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } = {}) {
   const needed = page * limit;
   const batchSize = needed <= SMALL_BATCH ? SMALL_BATCH : LARGE_BATCH;
 
@@ -298,6 +301,9 @@ async function getGlobalFeedPage(options, page, limit) {
   const age = entry ? Date.now() - entry.fetchedAt : Infinity;
   if (!entry || age > STALE_MS) {
     entry = await refresh(options, batchSize, { allowFallback: true });
+  } else if (forceRefresh && age > MIN_REFRESH_MS) {
+    // Wait for new results, but keep the cached feed if GDELT is busy.
+    entry = await refresh(options, entry.batchSize).catch(() => entry);
   } else if (age > FRESH_MS) {
     refresh(options, entry.batchSize).catch(() => undefined);
   }

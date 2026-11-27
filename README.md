@@ -15,7 +15,7 @@ The Express API for ReadHub. It serves a live global news feed, retains saved US
 
 Admins can generate one-off reports from saved US and India news coverage in the app. The report is an AI-written synthesis, not a replacement for publisher reporting, and includes links to source articles.
 
-News refresh and report generation are manual for now. Admins refresh headlines and request reports on demand; no scheduler is configured in this repository. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
+News refresh and report generation are on demand; no scheduler is configured in this repository. When a reader presses Refresh on the US or India feed and the saved copy is more than 3 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
 
 ### Global news feed
 
@@ -28,6 +28,7 @@ News refresh and report generation are manual for now. Admins refresh headlines 
 ```text
 backend/
 ├── helper/
+│   ├── aiClient.js       # Multi-provider AI client (Gemini → OpenRouter → NVIDIA failover)
 │   ├── aiPrompts.js      # System prompts and prompt builders for every model call
 │   ├── aiTools.js        # Tool schema (single source, converted for Gemini/OpenAI)
 │   ├── researchAgent.js  # Chat agent loop: tool rounds, evidence, citations
@@ -36,9 +37,14 @@ backend/
 │   ├── articleText.js    # Full-text loading with scrape-on-demand caching
 │   ├── scraperAgent.js   # SSRF-safe article fetcher and text extractor
 │   ├── eventPipeline.js  # Server-Sent Events writer for the chat stream
+│   ├── articleInsights.js # Ask AI / Forecast generation with a 24 h cache
+│   ├── globalNews.js     # GDELT feed with caching, queueing and GNews fallback
+│   ├── reporterPersonas.js # AI desk personas for reports
+│   ├── httpClient.js     # Shared axios instance (timeouts, size limits, no retries)
+│   ├── logger.js         # Structured JSON logs
 │   ├── authMiddleware.js # JWT cookie auth, requireAuth/requireAdmin
 │   └── rateLimit.js      # Per-IP and per-user limits
-├── models/               # Mongoose schemas and the multi-provider AI client
+├── models/               # Mongoose schemas only
 ├── routes/               # news, books, user, chatbot (/api/ai), aiReporter (/api/ai-hub/news)
 ├── tests/                # node:test unit tests
 └── scrapeNewsContent.js  # Maintenance job: npm run scrape:content
@@ -87,7 +93,7 @@ Results are cached per article for 24 hours (`articleinsights` collection, TTL i
 
 ### AI report personas
 
-Reports are written by named AI desk personas (`helper/reporterPersonas.js`): Atlas (world & politics), Ledger (business), Orbit (science & tech), Pulse (health), Sideline (sports), Marquee (culture), and Dispatch for the daily edition. The persona is chosen from the source articles' categories and sets tone and editorial emphasis only. Personas are always disclosed as AI in the byline, never presented as human journalists, and are instructed never to claim interviews, travel, or personal experience. Add a persona by appending to `PERSONAS` with its categories and style guide.
+Reports are written by named AI desk personas (`helper/reporterPersonas.js`): Atlas (world & politics), Ledger (business), Orbit (science & tech), Pulse (health), Sideline (sports), Marquee (culture), and Dispatch for the daily edition. The persona is chosen from the source articles' categories and sets tone and editorial emphasis only. Personas are always disclosed as AI in the byline, never presented as human journalists, and are instructed never to claim interviews, travel, or personal experience. Add a persona by appending to the `PERSONAS` list in that file with its categories and style guide.
 
 4. **Run the application**:
    - `npm run dev` for local development with hot reload.

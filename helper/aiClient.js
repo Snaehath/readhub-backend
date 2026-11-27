@@ -1,8 +1,8 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
-const httpClient = require("../helper/httpClient");
-const { geminiTools, openAiTools } = require("../helper/aiTools");
-const { CHAT_SYSTEM_PROMPT } = require("../helper/aiPrompts");
-const logger = require("../helper/logger");
+const httpClient = require("./httpClient");
+const { geminiTools, openAiTools } = require("./aiTools");
+const { CHAT_SYSTEM_PROMPT } = require("./aiPrompts");
+const logger = require("./logger");
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY?.trim();

@@ -1,4 +1,4 @@
-const { agenticChat } = require("../models/aiClient");
+const { agenticChat } = require("./aiClient");
 const { executeTool, TOOL_LABELS } = require("./chatTools");
 const { buildResearchPrompt } = require("./aiPrompts");
 

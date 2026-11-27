@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { normalizeHistory, parseJsonObject } = require("../models/aiClient");
+const { normalizeHistory, parseJsonObject } = require("../helper/aiClient");
 const { extractTerms } = require("../helper/newsSearch");
 const { geminiTools, openAiTools } = require("../helper/aiTools");
 const { isCompleteText } = require("../helper/articleText");

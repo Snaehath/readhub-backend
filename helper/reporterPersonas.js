@@ -93,4 +93,4 @@ const toByline = (persona) => ({
   bio: `${persona.penName} is ReadHub's AI writing persona for ${persona.beat}. Every report is written by AI from the linked sources.`,
 });
 
-module.exports = { PERSONAS, DAILY_PERSONA, choosePersona, toByline };
+module.exports = { choosePersona, toByline };

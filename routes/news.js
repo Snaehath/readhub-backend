@@ -71,7 +71,8 @@ const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // Saved US / India collections
 // ---------------------------------------------------------------------------
 
-const savedNewsHandler = (Model) => async (req, res) => {
+const savedNewsHandler = (region) => async (req, res) => {
+  const Model = SAVED_FEEDS[region].model;
   const { page, limit } = getPagination(req.query);
   const category = readCategory(req.query.category);
   if (category.error) return res.status(400).json({ error: "Invalid news category." });
@@ -87,6 +88,10 @@ const savedNewsHandler = (Model) => async (req, res) => {
     query.$or = [{ title: regex }, { description: regex }];
   }
   try {
+    if (req.query.refresh === "1") {
+      res.set("Cache-Control", "no-store");
+      await refreshSavedFeed(region);
+    }
     const result = await Model.paginate(query, {
       page,
       limit,
@@ -94,16 +99,23 @@ const savedNewsHandler = (Model) => async (req, res) => {
       select: "title description url urlToImage publishedAt category source",
       lean: true,
     });
-    return res.json({ currentPage: result.page, totalPages: result.totalPages, totalArticles: result.totalDocs, articles: result.docs });
+    const updatedAt = await lastUpdated(region);
+    return res.json({
+      currentPage: result.page,
+      totalPages: result.totalPages,
+      totalArticles: result.totalDocs,
+      updatedAt: updatedAt ? new Date(updatedAt).toISOString() : undefined,
+      articles: result.docs,
+    });
   } catch (_error) {
     return res.status(500).json({ error: "Failed to fetch news." });
   }
 };
 
-router.get("/new/pagination", savedNewsHandler(News));
-router.get("/newIn/pagination", savedNewsHandler(NewsIn));
-router.get("/search/us", savedNewsHandler(News));
-router.get("/search/in", savedNewsHandler(NewsIn));
+router.get("/new/pagination", savedNewsHandler("us"));
+router.get("/newIn/pagination", savedNewsHandler("in"));
+router.get("/search/us", savedNewsHandler("us"));
+router.get("/search/in", savedNewsHandler("in"));
 
 // ---------------------------------------------------------------------------
 // Global feed (GDELT with GNews fallback, cached; see helper/globalNews.js)
@@ -129,7 +141,9 @@ async function globalFeedHandler(req, res) {
       { term: term.value, category: category.value, country, language, freshness: discovery.freshness, sort: discovery.sort },
       page,
       limit,
+      { forceRefresh: req.query.refresh === "1" && page === 1 },
     );
+    if (req.query.refresh === "1") res.set("Cache-Control", "no-store");
     return res.json({
       provider: result.provider,
       currentPage: page,
@@ -195,27 +209,19 @@ async function saveArticles(Model, batches) {
 
 const hasUsableFields = (article) => article?.title && article.description && article.url && article.publishedAt && article.title !== "[Removed]";
 
-router.post("/fetch-categories/us", requireNewsRefreshAccess, async (_req, res) => {
-  if (!process.env.NEWS_API_KEY) return res.status(503).json({ error: "News provider is not configured." });
-  try {
-    const batches = await Promise.all(CATEGORIES.map(async (category) => {
-      // NewsAPI has no "politics" category, so use a keyword query for it.
-      const filter = category === "politics" ? { q: "politics" } : { category };
-      const response = await httpClient.get("https://newsapi.org/v2/top-headlines", {
-        params: { ...filter, country: "us", pageSize: 10, apiKey: process.env.NEWS_API_KEY },
-      });
-      return { category, articles: (response.data.articles || []).filter((article) => hasUsableFields(article) && article.urlToImage) };
-    }));
-    const saved = await saveArticles(News, batches);
-    return res.status(200).json({ message: `Fetched ${saved} US articles across ${CATEGORIES.length} categories.` });
-  } catch (error) {
-    logger.error("newsapi_ingestion_failed", { code: error.response?.status || error.code || "unknown" });
-    return res.status(500).json({ error: "Failed to fetch US news." });
-  }
-});
+async function ingestUs() {
+  const batches = await Promise.all(CATEGORIES.map(async (category) => {
+    // NewsAPI has no "politics" category, so use a keyword query for it.
+    const filter = category === "politics" ? { q: "politics" } : { category };
+    const response = await httpClient.get("https://newsapi.org/v2/top-headlines", {
+      params: { ...filter, country: "us", pageSize: 10, apiKey: process.env.NEWS_API_KEY },
+    });
+    return { category, articles: (response.data.articles || []).filter((article) => hasUsableFields(article) && article.urlToImage) };
+  }));
+  return { saved: await saveArticles(News, batches), categories: batches.length };
+}
 
-router.post("/fetch-categories/in", requireNewsRefreshAccess, async (_req, res) => {
-  if (!process.env.GNEWS_API_KEY) return res.status(503).json({ error: "News provider is not configured." });
+async function ingestIn() {
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const batches = [];
   // GNews free plans reject bursts, so categories are fetched sequentially.
@@ -231,14 +237,83 @@ router.post("/fetch-categories/in", requireNewsRefreshAccess, async (_req, res) 
     }
     await delay(1200);
   }
-  if (batches.length === 0) return res.status(502).json({ error: "Failed to fetch India news." });
-  try {
-    const saved = await saveArticles(NewsIn, batches);
-    return res.status(200).json({ message: `Fetched ${saved} India articles across ${batches.length} categories.` });
-  } catch (error) {
-    logger.error("gnews_ingestion_failed", { code: error.code || "unknown" });
-    return res.status(500).json({ error: "Failed to save India news." });
+  if (batches.length === 0) {
+    const error = new Error("Every GNews category request failed.");
+    error.code = "GNEWS_UNAVAILABLE";
+    throw error;
   }
-});
+  return { saved: await saveArticles(NewsIn, batches), categories: batches.length };
+}
+
+const SAVED_FEEDS = {
+  us: { model: News, ingest: ingestUs, envKey: "NEWS_API_KEY", label: "US" },
+  in: { model: NewsIn, ingest: ingestIn, envKey: "GNEWS_API_KEY", label: "India" },
+};
+
+// --- On-demand refresh of the saved feeds ----------------------------------
+// There is no scheduler (free-tier hosting), so a reader's refresh click pulls
+// new headlines when the saved copy is old. Each region ingests at most once per
+// SAVED_STALE_MS (at most 8 runs a day, within the NewsAPI/GNews free quotas),
+// one run at a time, and waits SAVED_RETRY_MS after a failure.
+
+const SAVED_STALE_MS = 3 * 60 * 60 * 1000;
+const SAVED_RETRY_MS = 15 * 60 * 1000;
+// Longer runs keep going in the background; the reader gets the current feed.
+const SAVED_REFRESH_WAIT_MS = 30000;
+const ingestState = {
+  us: { lastSuccess: 0, lastAttempt: 0, running: null },
+  in: { lastSuccess: 0, lastAttempt: 0, running: null },
+};
+
+/** When the region last got new articles (memory, or the newest document's ObjectId after a restart). */
+async function lastUpdated(region) {
+  const state = ingestState[region];
+  if (state.lastSuccess) return state.lastSuccess;
+  const newest = await SAVED_FEEDS[region].model.findOne().sort({ _id: -1 }).select("_id").lean().catch(() => null);
+  if (newest) state.lastSuccess = newest._id.getTimestamp().getTime();
+  return state.lastSuccess || null;
+}
+
+function runIngestion(region) {
+  const state = ingestState[region];
+  if (state.running) return state.running;
+  state.lastAttempt = Date.now();
+  state.running = SAVED_FEEDS[region].ingest()
+    .then((result) => {
+      state.lastSuccess = Date.now();
+      logger.info("saved_feed_ingested", { region, saved: result.saved, categories: result.categories });
+      return result;
+    })
+    .finally(() => { state.running = null; });
+  return state.running;
+}
+
+async function refreshSavedFeed(region) {
+  const state = ingestState[region];
+  if (!process.env[SAVED_FEEDS[region].envKey]) return;
+  if (!state.running) {
+    const updated = (await lastUpdated(region)) || 0;
+    if (Date.now() - updated < SAVED_STALE_MS || Date.now() - state.lastAttempt < SAVED_RETRY_MS) return;
+  }
+  const run = runIngestion(region).catch((error) => {
+    logger.warn("saved_feed_refresh_failed", { region, code: error.response?.status || error.code || "unknown" });
+  });
+  await Promise.race([run, new Promise((resolve) => setTimeout(resolve, SAVED_REFRESH_WAIT_MS).unref())]);
+}
+
+const ingestionRoute = (region) => async (_req, res) => {
+  const feed = SAVED_FEEDS[region];
+  if (!process.env[feed.envKey]) return res.status(503).json({ error: "News provider is not configured." });
+  try {
+    const { saved, categories } = await runIngestion(region);
+    return res.status(200).json({ message: `Fetched ${saved} ${feed.label} articles across ${categories} categories.` });
+  } catch (error) {
+    logger.error("news_ingestion_failed", { region, code: error.response?.status || error.code || "unknown" });
+    return res.status(502).json({ error: `Failed to fetch ${feed.label} news.` });
+  }
+};
+
+router.post("/fetch-categories/us", requireNewsRefreshAccess, ingestionRoute("us"));
+router.post("/fetch-categories/in", requireNewsRefreshAccess, ingestionRoute("in"));
 
 module.exports = router;

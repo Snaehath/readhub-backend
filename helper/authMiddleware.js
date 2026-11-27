@@ -62,4 +62,4 @@ function clearAuthCookie(res) {
   res.clearCookie(AUTH_COOKIE, cookieOptions());
 }
 
-module.exports = { AUTH_COOKIE, signToken, readAuthUser, requireAuth, requireAdmin, setAuthCookie, clearAuthCookie };
+module.exports = { AUTH_COOKIE, signToken, requireAuth, requireAdmin, setAuthCookie, clearAuthCookie };

@@ -1,7 +1,7 @@
 const express = require("express");
 const crypto = require("node:crypto");
 const mongoose = require("mongoose");
-const { agenticChat, parseJsonObject } = require("../models/aiClient");
+const { agenticChat, parseJsonObject } = require("../helper/aiClient");
 const { searchNewsContext } = require("../helper/newsSearch");
 const { loadArticleText } = require("../helper/articleText");
 const { requireAdmin } = require("../helper/authMiddleware");
