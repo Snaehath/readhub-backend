@@ -3,6 +3,7 @@ const crypto = require("node:crypto");
 const mongoose = require("mongoose");
 const { runResearchAgent } = require("../helper/researchAgent");
 const { readArticleSelection, getArticleInsight } = require("../helper/articleInsights");
+const { readPage, loadPage } = require("../helper/pageContext");
 const AgentEventPipeline = require("../helper/eventPipeline");
 const User = require("../models/user");
 const logger = require("../helper/logger");
@@ -19,7 +20,7 @@ const HISTORY_FOR_MODEL = 10;
 const isSessionId = (value) => typeof value === "string" && value.length > 0 && value.length <= 100;
 
 router.post("/chat-stream", chatLimiter, async (req, res) => {
-  const { userMessage, sessionId, regenerate } = req.body || {};
+  const { userMessage, sessionId, regenerate, page: rawPage } = req.body || {};
   if (typeof userMessage !== "string" || !userMessage.trim() || userMessage.length > 4000) {
     return res.status(400).json({ error: "A message between 1 and 4000 characters is required." });
   }
@@ -64,16 +65,17 @@ router.post("/chat-stream", chatLimiter, async (req, res) => {
   const startTime = Date.now();
 
   try {
+    // The page only adds context, so the chat goes on without it if it can't be loaded.
+    const page = await loadPage(readPage(rawPage)).catch(() => null);
     const { reply, evidence, events } = await runResearchAgent({
       userMessage,
       history: baseMessages.slice(-HISTORY_FOR_MODEL),
+      page,
       pipeline,
       signal: controller.signal,
     });
     const latency = ((Date.now() - startTime) / 1000).toFixed(1);
-    const sources = evidence
-      .filter((item) => item.url)
-      .map(({ citationNumber, title, publisher, url }) => ({ citationNumber, title, publisher, url }));
+    const sources = evidence.map(({ citationNumber, title, publisher, url }) => ({ citationNumber, title, publisher, url }));
     const botMessageId = new mongoose.Types.ObjectId();
     const now = new Date();
     const newMessages = [

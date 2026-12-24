@@ -82,6 +82,10 @@ Authentication uses a short-lived HttpOnly cookie. The frontend should call the 
 
 State-changing requests are CSRF-checked by `Origin`. A request is accepted when its origin is in `FRONTEND_ORIGINS` (or the built-in production/localhost list), when it arrives through the frontend proxy with a matching `X-Forwarded-Host` (this covers preview deploys, LAN IPs, and other ports automatically), or, outside production, from any `localhost` port. Rejections are logged as `request_origin_rejected` with the origin, so a blocked custom domain is easy to diagnose.
 
+### Assistant page context
+
+`POST /api/ai/chat-stream` accepts an optional `page` describing what the reader has on screen: `{ type: "report", id }` for an AI report (its text is loaded from the database) or `{ type: "list", label, items: [{ title, by, url, publishedAt, summary }] }` for visible stories or books (at most 24, trimmed). `helper/pageContext.js` validates it and numbers list items by position so answers can cite them. Page text is passed to the model as untrusted data and is not stored; an unusable `page` is ignored.
+
 ### Ask AI and Forecast
 
 `POST /api/ai/chat` (explain) and `POST /api/ai/futureNews` (forecast) accept a saved article (`{ id, selectedCountry }`) or a live global-feed article (`{ article: { title, url, ... } }`). The server loads the article's full text (scraping the publisher once and caching it on saved articles, since NewsAPI/GNews store only truncated text), then:
