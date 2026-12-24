@@ -90,7 +90,12 @@ const savedNewsHandler = (region) => async (req, res) => {
   try {
     if (req.query.refresh === "1") {
       res.set("Cache-Control", "no-store");
-      await refreshSavedFeed(region);
+      await refreshSavedFeed(region, REFRESH_WAIT_MS);
+    } else {
+      // Ordinary reads keep the feed current too. Readers only wait for new
+      // headlines when the saved ones are over a day old.
+      const age = Date.now() - ((await lastUpdated(region)) || 0);
+      await refreshSavedFeed(region, age > SAVED_OUTDATED_MS ? OUTDATED_WAIT_MS : 0);
     }
     const result = await Model.paginate(query, {
       page,
@@ -258,15 +263,17 @@ const SAVED_FEEDS = {
 };
 
 // --- On-demand refresh of the saved feeds ----------------------------------
-// There is no scheduler (free-tier hosting), so a reader's refresh click pulls
-// new headlines when the saved copy is old. Each region ingests at most once per
+// There is no scheduler (free-tier hosting), so reading or refreshing a saved
+// feed pulls new headlines when the saved copy is old. Each region ingests at most once per
 // SAVED_STALE_MS (at most 8 runs a day, within the NewsAPI/GNews free quotas),
 // one run at a time, and waits SAVED_RETRY_MS after a failure.
 
 const SAVED_STALE_MS = 3 * 60 * 60 * 1000;
 const SAVED_RETRY_MS = 15 * 60 * 1000;
+const SAVED_OUTDATED_MS = 24 * 60 * 60 * 1000;
 // Longer runs keep going in the background; the reader gets the current feed.
-const SAVED_REFRESH_WAIT_MS = 30000;
+const REFRESH_WAIT_MS = 30000;
+const OUTDATED_WAIT_MS = 15000;
 const ingestState = {
   us: { lastSuccess: 0, lastAttempt: 0, running: null },
   in: { lastSuccess: 0, lastAttempt: 0, running: null },
@@ -295,7 +302,8 @@ function runIngestion(region) {
   return state.running;
 }
 
-async function refreshSavedFeed(region) {
+/** Start an ingestion if the region is due one, and wait up to waitMs for it. */
+async function refreshSavedFeed(region, waitMs) {
   const state = ingestState[region];
   if (!process.env[SAVED_FEEDS[region].envKey]) return;
   if (!state.running) {
@@ -305,7 +313,7 @@ async function refreshSavedFeed(region) {
   const run = runIngestion(region).catch((error) => {
     logger.warn("saved_feed_refresh_failed", { region, code: error.response?.status || error.code || "unknown" });
   });
-  await Promise.race([run, new Promise((resolve) => setTimeout(resolve, SAVED_REFRESH_WAIT_MS).unref())]);
+  if (waitMs) await Promise.race([run, new Promise((resolve) => setTimeout(resolve, waitMs).unref())]);
 }
 
 const ingestionRoute = (region) => async (_req, res) => {

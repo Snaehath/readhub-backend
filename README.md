@@ -15,7 +15,7 @@ The Express API for ReadHub. It serves a live global news feed, retains saved US
 
 Admins can generate one-off reports from saved US and India news coverage in the app. The report is an AI-written synthesis, not a replacement for publisher reporting, and includes links to source articles.
 
-News refresh and report generation are on demand; no scheduler is configured in this repository. When a reader presses Refresh on the US or India feed and the saved copy is more than 3 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
+News refresh and report generation are on demand; no scheduler is configured in this repository. When a US or India feed is read (including by the home page) or refreshed and the saved copy is more than 3 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Ordinary reads do not wait for it unless the copy is over 24 hours old, and then for at most 15 seconds. Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
 
 ### Global news feed
 
@@ -114,7 +114,7 @@ Reports are written by named AI desk personas (`helper/reporterPersonas.js`): At
 - `/health/live` checks the process and `/health/ready` checks MongoDB connectivity. Add external uptime monitoring against readiness.
 - Provider calls have request timeouts and automatic provider failover. JSON logs include provider, model, failure code, and server lifecycle events without logging prompts or API keys.
 - API throttles currently use an in-process store. Configure a shared rate-limit store before scaling to multiple backend instances.
-- News ingestion accepts an admin request or a trusted scheduler sending `X-Cron-Secret`. News refresh and report generation are manual in the current deployment. `NEWS_INGESTION_CRON_SECRET` is only needed if you later configure an external scheduler; there are no GitHub Actions workflows in this repository.
+- News ingestion accepts an admin request or a trusted scheduler sending `X-Cron-Secret`. News refresh runs when a saved feed is read, and report generation is manual in the current deployment. `NEWS_INGESTION_CRON_SECRET` is only needed if you later configure an external scheduler; there are no GitHub Actions workflows in this repository.
 - Before release, verify frontend/backend origins, production secrets, DB connectivity and restore plan, AI failover, manual news refresh and report generation, account deletion, and health checks. Configure and verify a scheduler only if you re-enable automatic ingestion or daily editions. Run `npm test` and `npm run check` locally, and review Dependabot alerts.
 
 The server exposes `/health/live` for process liveness and `/health/ready` for MongoDB readiness. API requests are rate-limited in-process; use a shared limiter store before running multiple backend instances.
