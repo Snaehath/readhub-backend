@@ -69,6 +69,20 @@ const gdeltLanguageMap = {
 const DEFAULT_GLOBAL_TERMS = "world OR government OR election OR economy OR business OR technology OR sports OR science OR health";
 
 const isValidCountry = (country) => country === "world" || Object.hasOwn(gdeltCountryMap, country);
+const MAX_REGIONS = 10;
+
+/**
+ * Normalise a "countries" list (e.g. "us,in,gb") for the multi-region feed:
+ * lowercase, de-duplicated, sorted (so one cache entry serves every order),
+ * 2-10 valid codes. Returns the canonical string, or null if invalid.
+ */
+function normalizeCountries(value) {
+  if (typeof value !== "string") return null;
+  const codes = [...new Set(value.toLowerCase().split(",").map((code) => code.trim()).filter(Boolean))].sort();
+  if (codes.length < 2 || codes.length > MAX_REGIONS || !codes.every((code) => Object.hasOwn(gdeltCountryMap, code))) return null;
+  return codes.join(",");
+}
+const isMultiRegion = (country) => country.includes(",");
 const isValidLanguage = (language) => language === "all" || Object.hasOwn(gdeltLanguageMap, language);
 
 function safeHttpsUrl(value) {
@@ -101,7 +115,12 @@ function gdeltTimespan(freshness, sort) {
 function buildGdeltQuery({ term, category, country, language }) {
   const parts = [term ? `(${term.replace(/["\\()]/g, " ")})` : `(${DEFAULT_GLOBAL_TERMS})`];
   if (category) parts.push(`(${gdeltCategoryTerms[category]})`);
-  if (country !== "world") parts.push(`sourcecountry:${gdeltCountryMap[country]}`);
+  if (isMultiRegion(country)) {
+    // One query for every region: GDELT ORs the sourcecountry filters.
+    parts.push(`(${country.split(",").map((code) => `sourcecountry:${gdeltCountryMap[code]}`).join(" OR ")})`);
+  } else if (country !== "world") {
+    parts.push(`sourcecountry:${gdeltCountryMap[country]}`);
+  }
   if (language !== "all") parts.push(`sourcelang:${gdeltLanguageMap[language]}`);
   return parts.join(" ");
 }
@@ -178,6 +197,25 @@ async function fetchGdelt(options, batchSize) {
   });
 }
 
+/**
+ * Round-robin articles across source countries, keeping each country's own
+ * order, so a high-volume country (usually the US) can't fill whole pages.
+ */
+function interleaveByCountry(articles) {
+  const groups = new Map();
+  for (const article of articles) {
+    const key = article.sourceCountry || "unknown";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(article);
+  }
+  const queues = [...groups.values()];
+  const mixed = [];
+  for (let index = 0; mixed.length < articles.length; index += 1) {
+    for (const queue of queues) if (index < queue.length) mixed.push(queue[index]);
+  }
+  return mixed;
+}
+
 // --- GNews fallback (budgeted) ---------------------------------------------
 
 const gnewsBudget = { day: "", requests: 0 };
@@ -199,7 +237,8 @@ async function fetchGnews({ term, category, freshness, sort, country, language }
   const params = term
     ? { q: query, max: 10, sortby: "publishedAt", apikey: process.env.GNEWS_API_KEY }
     : { category: gnewsCategoryMap[category] || "world", max: 10, apikey: process.env.GNEWS_API_KEY };
-  if (country !== "world") params.country = country;
+  // GNews takes one country; a multi-region fallback asks for world headlines.
+  if (country !== "world" && !isMultiRegion(country)) params.country = country;
   if (language !== "all") params.lang = language;
   const response = await httpClient.get(term ? "https://gnews.io/api/v4/search" : "https://gnews.io/api/v4/top-headlines", { params, httpsAgent: ipv4Agent });
 
@@ -317,7 +356,8 @@ function refresh(options, batchSize, { allowFallback = false } = {}) {
   if (inFlight.has(flightKey)) return inFlight.get(flightKey);
   const promise = (async () => {
     try {
-      const articles = await fetchGdelt(options, batchSize);
+      const fetched = await fetchGdelt(options, batchSize);
+      const articles = isMultiRegion(options.country) ? interleaveByCountry(fetched) : fetched;
       const entry = { provider: "GDELT", articles, batchSize, fetchedAt: Date.now() };
       // An empty GDELT result is cached only if no fallback can do better.
       if (articles.length > 0 || !allowFallback || !process.env.GNEWS_API_KEY) {
@@ -346,7 +386,8 @@ function refresh(options, batchSize, { allowFallback = false } = {}) {
  */
 async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } = {}) {
   const needed = page * limit;
-  const batchSize = needed <= SMALL_BATCH ? SMALL_BATCH : LARGE_BATCH;
+  // A multi-region feed needs the large batch up front to have enough of each region to mix.
+  const batchSize = needed <= SMALL_BATCH && !isMultiRegion(options.country) ? SMALL_BATCH : LARGE_BATCH;
 
   // A larger cached batch can also answer small-batch pages.
   // Search results are memory-only (see writeCache), so skip the database lookup for them.
@@ -394,4 +435,4 @@ async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } 
   };
 }
 
-module.exports = { getGlobalFeedPage, isValidCountry, isValidLanguage, gdeltTimespan, parseGdeltDate };
+module.exports = { getGlobalFeedPage, isValidCountry, isValidLanguage, normalizeCountries, interleaveByCountry, gdeltTimespan, parseGdeltDate };

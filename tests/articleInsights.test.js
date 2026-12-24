@@ -26,3 +26,18 @@ test("normalizeForecast cleans model output into the UI shape", () => {
   assert.deepEqual(forecast.assumptions, []);
   assert.throws(() => normalizeForecast({ outlook: "", scenarios: [] }));
 });
+
+test("normalizeCountries accepts 2-10 valid regions in a canonical order", () => {
+  const { normalizeCountries } = require("../helper/globalNews");
+  assert.equal(normalizeCountries("us,IN, gb,us"), "gb,in,us");
+  assert.equal(normalizeCountries("us"), null, "one region is not a multi-region feed");
+  assert.equal(normalizeCountries("us,xx"), null);
+  assert.equal(normalizeCountries(["us", "in"]), null);
+});
+
+test("interleaveByCountry mixes regions round-robin and keeps every article", () => {
+  const { interleaveByCountry } = require("../helper/globalNews");
+  const make = (country, n) => Array.from({ length: n }, (_, i) => ({ id: `${country}${i}`, sourceCountry: country }));
+  const mixed = interleaveByCountry([...make("US", 4), ...make("India", 2), ...make("UK", 1)]);
+  assert.deepEqual(mixed.map((a) => a.id), ["US0", "India0", "UK0", "US1", "India1", "US2", "US3"]);
+});

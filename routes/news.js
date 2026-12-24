@@ -5,7 +5,7 @@ const httpClient = require("../helper/httpClient");
 const News = require("../models/news");
 const NewsIn = require("../models/newsIn");
 const { requireAdmin } = require("../helper/authMiddleware");
-const { getGlobalFeedPage, isValidCountry, isValidLanguage } = require("../helper/globalNews");
+const { getGlobalFeedPage, isValidCountry, isValidLanguage, normalizeCountries } = require("../helper/globalNews");
 const logger = require("../helper/logger");
 
 const router = express.Router();
@@ -129,8 +129,15 @@ async function globalFeedHandler(req, res) {
   if (!discovery) return res.status(400).json({ error: "Invalid sort or freshness option." });
   const term = readSearchTerm(req.query.q);
   if (term.error) return res.status(400).json({ error: term.error });
-  const country = req.query.country ?? "world";
-  if (typeof country !== "string" || !isValidCountry(country)) return res.status(400).json({ error: "Invalid news country filter." });
+  // "countries" (2-10 codes) is the "All my regions" feed; otherwise one "country".
+  let country;
+  if (req.query.countries !== undefined) {
+    country = normalizeCountries(req.query.countries);
+    if (!country) return res.status(400).json({ error: "Choose between 2 and 10 valid regions." });
+  } else {
+    country = req.query.country ?? "world";
+    if (typeof country !== "string" || !isValidCountry(country)) return res.status(400).json({ error: "Invalid news country filter." });
+  }
   const language = req.query.language ?? "en";
   if (typeof language !== "string" || !isValidLanguage(language)) return res.status(400).json({ error: "Invalid news language filter." });
   // GDELT has no stable pagination; deep pages come from the cached large batch.
