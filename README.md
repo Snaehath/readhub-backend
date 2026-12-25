@@ -8,12 +8,12 @@ The Express API for ReadHub. It serves a live global news feed, retains saved US
 
 - Live global news metadata search through GDELT, plus ingestion and keyword search across saved US and India articles used by AI features.
 - AI assistant and article analysis with provider failover.
-- AI reports built from saved reporting, with inline citations and links to their sources.
+- AI reports built from live (GDELT, GNews) and saved reporting, with inline citations and links to their sources.
 - Cookie-based authentication, chat history, books, health checks, and account lifecycle endpoints.
 
 ### On-demand AI reports
 
-Admins can generate one-off reports from saved US and India news coverage in the app. The report is an AI-written synthesis, not a replacement for publisher reporting, and includes links to source articles.
+Admins can generate one-off reports in the app. `helper/reportWriter.js` turns the topic into search words and a country, searches GDELT, GNews and the saved US/India news together, lets the model drop off-topic matches, and writes from up to 6 readable sources. GDELT often refuses requests when busy, so it is retried for up to 70 seconds; if it stays busy, matching stories from the GDELT feeds cached in the last day are used instead. Each saved source records where it was found (`foundVia`). The report is an AI-written synthesis, not a replacement for publisher reporting, and includes links to source articles.
 
 News refresh and report generation are on demand; no scheduler is configured in this repository. When a US or India feed is read (including by the home page) or refreshed and the saved copy is more than 3 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Ordinary reads do not wait for it unless the copy is over 24 hours old, and then for at most 15 seconds. Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
 
@@ -39,6 +39,7 @@ backend/
 │   ├── eventPipeline.js  # Server-Sent Events writer for the chat stream
 │   ├── articleInsights.js # Ask AI / Forecast generation with a 24 h cache
 │   ├── globalNews.js     # GDELT feed with caching, queueing and GNews fallback
+│   ├── reportWriter.js   # AI reports: plan, gather, select and write
 │   ├── reporterPersonas.js # AI desk personas for reports
 │   ├── httpClient.js     # Shared axios instance (timeouts, size limits, no retries)
 │   ├── logger.js         # Structured JSON logs

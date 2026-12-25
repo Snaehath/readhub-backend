@@ -1,13 +1,9 @@
 const express = require("express");
 const crypto = require("node:crypto");
 const mongoose = require("mongoose");
-const { agenticChat, parseJsonObject } = require("../helper/aiClient");
-const { searchNewsContext } = require("../helper/newsSearch");
-const { loadArticleText } = require("../helper/articleText");
 const { requireAdmin } = require("../helper/authMiddleware");
 const { adminJobLimiter } = require("../helper/rateLimit");
-const { WRITER_SYSTEM_PROMPT, buildReporterPrompt } = require("../helper/aiPrompts");
-const { choosePersona, toByline } = require("../helper/reporterPersonas");
+const { gatherSources, writeReport, toSourceRecords, uniqueStories } = require("../helper/reportWriter");
 const AiNews = require("../models/aiNews");
 const News = require("../models/news");
 const NewsIn = require("../models/newsIn");
@@ -16,65 +12,8 @@ const logger = require("../helper/logger");
 
 const router = express.Router();
 
-const SOURCE_TEXT_CHARS = 2000;
 const STORY_FIELDS = "title description content url source publishedAt category";
-
-function isHttpUrl(value) {
-  try {
-    const url = new URL(value);
-    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
-  } catch {
-    return false;
-  }
-}
-
-function uniqueByUrl(stories, limit) {
-  const seen = new Set();
-  return stories.filter((story) => story.title && isHttpUrl(story.url) && !seen.has(story.url) && seen.add(story.url)).slice(0, limit);
-}
-
-const toSourceRecords = (stories) => stories.map((story, index) => ({
-  citationNumber: index + 1,
-  title: story.title,
-  url: story.url,
-  sourceName: story.source?.name || "Unknown publisher",
-  category: story.category?.[0] || "News",
-  publishedAt: story.publishedAt,
-}));
-
-/**
- * Load each story's text (capped per source so every citation keeps evidence),
- * ask the model for a JSON article, and validate the result.
- */
-async function writeReport(assignment, stories, { daily = false } = {}) {
-  const persona = choosePersona(stories, { daily });
-  const texts = await Promise.all(stories.map((story) => loadArticleText(story)));
-  const sources = stories.map((story, index) => ({
-    sourceNumber: index + 1,
-    headline: story.title,
-    publisher: story.source?.name || "Unknown publisher",
-    publishedAt: story.publishedAt,
-    articleText: (texts[index] || "Article text was unavailable.").slice(0, SOURCE_TEXT_CHARS),
-  }));
-  const response = await agenticChat(buildReporterPrompt(assignment, sources, persona), [], {
-    tools: false,
-    jsonMode: true,
-    system: WRITER_SYSTEM_PROMPT(),
-  });
-  const generated = parseJsonObject(response.text);
-  if (typeof generated.title !== "string" || !generated.title.trim() || typeof generated.content !== "string" || !generated.content.trim()) {
-    throw new Error("The report provider returned incomplete article content.");
-  }
-  return {
-    title: generated.title.trim().slice(0, 180),
-    summary: typeof generated.summary === "string" ? generated.summary.trim().slice(0, 1200) : "",
-    content: generated.content.trim().slice(0, 30000),
-    researchData: JSON.stringify(sources).slice(0, 12000),
-    authorName: persona.penName,
-    category: persona.desk,
-    persona: toByline(persona),
-  };
-}
+const MIN_REPORT_SOURCES = 2;
 
 router.post("/trigger", requireAdmin, adminJobLimiter, async (req, res) => {
   const topic = typeof req.body?.topic === "string" ? req.body.topic.trim() : "";
@@ -83,9 +22,9 @@ router.post("/trigger", requireAdmin, adminJobLimiter, async (req, res) => {
   }
 
   try {
-    const stories = uniqueByUrl(await searchNewsContext(topic, 6), 5);
-    if (stories.length === 0) {
-      return res.status(404).json({ error: "No saved news matches this topic yet. Try a broader topic." });
+    const stories = await gatherSources(topic);
+    if (stories.length < MIN_REPORT_SOURCES) {
+      return res.status(404).json({ error: "Not enough recent news on this topic. Try a broader topic." });
     }
     const report = await writeReport(topic, stories);
     const news = await AiNews.create({
@@ -131,7 +70,7 @@ router.post("/daily", async (req, res) => {
       .sort({ publishedAt: -1 }).limit(12).select(STORY_FIELDS).lean()
       .then((stories) => stories.map((story) => ({ ...story, sourceRegion })));
     const [usStories, indiaStories] = await Promise.all([recent(News, "US"), recent(NewsIn, "IN")]);
-    const stories = uniqueByUrl(
+    const stories = uniqueStories(
       [...usStories, ...indiaStories].sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt)),
       5,
     );

@@ -195,4 +195,24 @@ function parseJsonObject(text) {
   return JSON.parse(start >= 0 && end > start ? text.slice(start, end + 1) : text);
 }
 
-module.exports = { agenticChat, parseJsonObject, normalizeHistory };
+/**
+ * Ask for a JSON object and check it with `validate`. Models now and then return
+ * cut-off or malformed JSON, so a bad answer is asked for again.
+ */
+async function agenticJson(prompt, { validate = () => true, attempts = 3, ...options } = {}) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const { text } = await agenticChat(prompt, [], { ...options, tools: false, jsonMode: true });
+    try {
+      const value = parseJsonObject(text);
+      if (value && typeof value === "object" && validate(value)) return value;
+    } catch {
+      // Not valid JSON; try again below.
+    }
+    logger.warn("ai_json_invalid", { attempt, chars: text.length });
+  }
+  const error = new Error("The AI provider kept returning unusable JSON.");
+  error.code = "AI_INVALID_JSON";
+  throw error;
+}
+
+module.exports = { agenticChat, agenticJson, parseJsonObject, normalizeHistory };

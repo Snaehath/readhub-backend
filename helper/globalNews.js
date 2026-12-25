@@ -96,6 +96,9 @@ function safeHttpsUrl(value) {
 
 const articleId = (url) => crypto.createHash("sha256").update(url).digest("hex");
 
+// GDELT puts spaces around punctuation: "FDI rises to $9 . 6 billion , says RBI".
+const tidyGdeltTitle = (title) => title.replace(/(\d) ([.,]) (?=\d)/g, "$1$2").replace(/ +([,.;:!?%])(?=\s|$)/g, "$1").trim();
+
 // GDELT "seendate" is formatted YYYYMMDDTHHMMSSZ.
 function parseGdeltDate(value) {
   const match = typeof value === "string" && value.match(/^(\d{4})(\d{2})(\d{2})T?(\d{2})(\d{2})(\d{2})/);
@@ -112,8 +115,11 @@ function gdeltTimespan(freshness, sort) {
   return freshness;
 }
 
-function buildGdeltQuery({ term, category, country, language }) {
-  const parts = [term ? `(${term.replace(/["\\()]/g, " ")})` : `(${DEFAULT_GLOBAL_TERMS})`];
+/** "rupee OR \"stock market\"": matches stories containing any of the keywords. */
+const anyOf = (keywords) => keywords.map((word) => (/[\s-]/.test(word) ? `"${word}"` : word)).join(" OR ");
+
+function buildGdeltQuery({ term, keywords, category, country, language }) {
+  const parts = [keywords ? `(${anyOf(keywords)})` : term ? `(${term.replace(/["\\()]/g, " ")})` : `(${DEFAULT_GLOBAL_TERMS})`];
   if (category) parts.push(`(${gdeltCategoryTerms[category]})`);
   if (isMultiRegion(country)) {
     // One query for every region: GDELT ORs the sourcecountry filters.
@@ -143,8 +149,8 @@ function enqueueGdelt(fn) {
   return run;
 }
 
-async function fetchGdelt(options, batchSize) {
-  if (Date.now() < gdeltCooldownUntil) {
+async function fetchGdelt(options, batchSize, { ignoreCooldown = false } = {}) {
+  if (!ignoreCooldown && Date.now() < gdeltCooldownUntil) {
     const error = new Error("GDELT is cooling down after rate limiting.");
     error.code = "GDELT_COOLDOWN";
     throw error;
@@ -156,7 +162,7 @@ async function fetchGdelt(options, batchSize) {
       format: "json",
       maxrecords: batchSize,
       timespan: gdeltTimespan(options.freshness, options.sort),
-      sort: options.sort === "oldest" ? "DateAsc" : "DateDesc",
+      sort: { oldest: "DateAsc", relevance: "HybridRel" }[options.sort] || "DateDesc",
     },
     timeout: GDELT_TIMEOUT_MS,
     responseType: "text",
@@ -177,7 +183,7 @@ async function fetchGdelt(options, batchSize) {
   const seen = new Set();
   return data.articles.flatMap((article) => {
     const url = safeHttpsUrl(article.url);
-    const title = typeof article.title === "string" ? article.title.trim() : "";
+    const title = typeof article.title === "string" ? tidyGdeltTitle(article.title) : "";
     const publishedAt = parseGdeltDate(article.seendate);
     if (!url || !title || !publishedAt || seen.has(url)) return [];
     seen.add(url);
@@ -435,4 +441,76 @@ async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } 
   };
 }
 
-module.exports = { getGlobalFeedPage, isValidCountry, isValidLanguage, normalizeCountries, interleaveByCountry, gdeltTimespan, parseGdeltDate };
+// --- Live search for AI reports ----------------------------------------------
+
+const LIVE_SEARCH_BATCH = 50;
+// GDELT often refuses requests when it is busy and accepts the same one shortly
+// after, so a report keeps asking (one spaced request at a time) for this long.
+const LIVE_SEARCH_WAIT_MS = 70000;
+const GDELT_RETRY_MIN_MS = 15000;
+
+async function searchGdeltPatiently(options) {
+  const deadline = Date.now() + LIVE_SEARCH_WAIT_MS;
+  for (;;) {
+    try {
+      return await fetchGdelt(options, LIVE_SEARCH_BATCH, { ignoreCooldown: true });
+    } catch (error) {
+      const busy = error.response?.status === 429 || error.response?.status >= 500 || ["GDELT_RATE_LIMITED", "ECONNRESET"].includes(error.code);
+      if (!busy || deadline - Date.now() < GDELT_RETRY_MIN_MS) throw error;
+    }
+  }
+}
+
+/** Stories containing a keyword, from one country ("world" for any), in feeds GDELT gave us earlier. */
+function matchCachedStories(articles, { keywords, country }) {
+  const pattern = new RegExp(`(?:^|[^\\p{L}\\p{N}])(?:${keywords.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}])`, "iu");
+  return articles.filter((article) =>
+    pattern.test(`${article.title} ${article.description || ""}`)
+    && (country === "world" || (article.sourceCountry || "").replace(/\s+/g, "").toLowerCase() === gdeltCountryMap[country]));
+}
+
+/** GDELT stories for a report: a live search, or the feeds saved in the last day when GDELT stays busy. */
+async function searchGdeltForReport(options) {
+  try {
+    return await searchGdeltPatiently(options);
+  } catch (error) {
+    const feeds = await FeedCache.find({ provider: "GDELT", key: { $regex: `\\|${options.language}\\|` } })
+      .select("articles").sort({ fetchedAt: -1 }).limit(10).lean().catch(() => []);
+    const matches = matchCachedStories(feeds.flatMap((feed) => feed.articles), options).slice(0, LIVE_SEARCH_BATCH);
+    if (matches.length === 0) throw error;
+    logger.info("live_search_used_saved_feeds", { matches: matches.length });
+    return matches;
+  }
+}
+
+/**
+ * Current stories matching any of the keywords, from GDELT and GNews together.
+ * A provider that is busy or down is skipped. Each story carries `foundVia`.
+ */
+async function searchLiveNews({ keywords, country = "world", language = "en" }) {
+  const options = { keywords, country, language, freshness: "3d", sort: "relevance" };
+  const attempt = async (provider, fetchStories) => {
+    let timer;
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("Live search timed out."), { code: "TIMEOUT" })), LIVE_SEARCH_WAIT_MS + 5000);
+    });
+    try {
+      const stories = await Promise.race([fetchStories(), timeout]);
+      return stories.map((story) => ({ ...story, foundVia: provider }));
+    } catch (error) {
+      const code = error.response?.status || error.code || error.name || "unknown";
+      logger.warn("live_search_failed", { provider, code });
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const [gdelt, gnews] = await Promise.all([
+    attempt("GDELT", () => searchGdeltForReport(options)),
+    attempt("GNews", () => fetchGnews({ ...options, term: anyOf(keywords), freshness: "7d", sort: "latest" })),
+  ]);
+  // Alternate, so a cut-off list still holds both.
+  return Array.from({ length: Math.max(gdelt.length, gnews.length) }, (_, index) => [gnews[index], gdelt[index]]).flat().filter(Boolean);
+}
+
+module.exports = { searchLiveNews, matchCachedStories, tidyGdeltTitle, buildGdeltQuery, getGlobalFeedPage, isValidCountry, isValidLanguage, normalizeCountries, interleaveByCountry, gdeltTimespan, parseGdeltDate };

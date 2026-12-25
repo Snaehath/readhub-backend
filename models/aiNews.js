@@ -26,6 +26,7 @@ const aiNewsSchema = new mongoose.Schema({
     sourceName: String,
     category: String,
     publishedAt: Date,
+    foundVia: String, // "GDELT", "GNews" or "Saved news"
   }],
   isCompleted: { type: Boolean, default: true },
   createdAt: { type: Date, default: Date.now }
