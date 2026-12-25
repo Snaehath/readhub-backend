@@ -20,7 +20,9 @@ const logger = require("./logger");
 // feeds are persisted; search results stay in memory.
 // ---------------------------------------------------------------------------
 
-const FRESH_MS = 10 * 60 * 1000;
+const FRESH_MS = 4 * 60 * 60 * 1000;
+// A GNews fallback feed is only a stand-in, so GDELT is tried again soon.
+const FALLBACK_FRESH_MS = 5 * 60 * 1000;
 const STALE_MS = 24 * 60 * 60 * 1000;
 // A manual refresh re-fetches only when the cached feed is at least this old,
 // so repeated clicks can't hammer GDELT.
@@ -376,8 +378,7 @@ function refresh(options, batchSize, { allowFallback = false } = {}) {
       if (!allowFallback || !process.env.GNEWS_API_KEY) throw error;
     }
     const fallback = await fetchGnews(options);
-    // Fallback results are kept briefly so GDELT is retried soon.
-    const entry = { provider: "GNews", articles: fallback, batchSize, fetchedAt: Date.now() - FRESH_MS / 2 };
+    const entry = { provider: "GNews", articles: fallback, batchSize, fetchedAt: Date.now() };
     writeCache(key, entry, { persist: !options.term });
     return entry;
   })().finally(() => inFlight.delete(flightKey));
@@ -407,7 +408,7 @@ async function getGlobalFeedPage(options, page, limit, { forceRefresh = false } 
   } else if (forceRefresh && age > MIN_REFRESH_MS) {
     // Wait for new results, but keep the cached feed if GDELT is busy.
     entry = await refresh(options, entry.batchSize).catch(() => entry);
-  } else if (age > FRESH_MS) {
+  } else if (age > (entry.provider === "GNews" ? FALLBACK_FRESH_MS : FRESH_MS)) {
     refresh(options, entry.batchSize).catch(() => undefined);
   }
 

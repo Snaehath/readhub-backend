@@ -265,10 +265,10 @@ const SAVED_FEEDS = {
 // --- On-demand refresh of the saved feeds ----------------------------------
 // There is no scheduler (free-tier hosting), so reading or refreshing a saved
 // feed pulls new headlines when the saved copy is old. Each region ingests at most once per
-// SAVED_STALE_MS (at most 8 runs a day, within the NewsAPI/GNews free quotas),
+// SAVED_STALE_MS (at most 6 runs a day, within the NewsAPI/GNews free quotas),
 // one run at a time, and waits SAVED_RETRY_MS after a failure.
 
-const SAVED_STALE_MS = 3 * 60 * 60 * 1000;
+const SAVED_STALE_MS = 4 * 60 * 60 * 1000;
 const SAVED_RETRY_MS = 15 * 60 * 1000;
 const SAVED_OUTDATED_MS = 24 * 60 * 60 * 1000;
 // Longer runs keep going in the background; the reader gets the current feed.

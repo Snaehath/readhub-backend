@@ -1,6 +1,7 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const httpClient = require("./httpClient");
 const { geminiTools, openAiTools } = require("./aiTools");
+const { isAction } = require("./chatActions");
 const { CHAT_SYSTEM_PROMPT } = require("./aiPrompts");
 const logger = require("./logger");
 
@@ -45,13 +46,19 @@ function normalizeHistory(history = []) {
   return recent;
 }
 
+// One turn may ask for several things at once ("dark mode and business news").
+const MAX_CALLS_PER_TURN = 4;
+const toToolCalls = (calls) => ({ type: "tool_call", calls: calls.slice(0, MAX_CALLS_PER_TURN).map(({ name, args }) => toToolCall(name, args)) });
+
 function toToolCall(name, args) {
   if (name === "research_news_topic" && typeof args?.query === "string" && args.query.trim()) {
-    return { type: "tool_call", functionName: name, args: { query: args.query.trim().slice(0, 200) } };
+    return { functionName: name, args: { query: args.query.trim().slice(0, 200) } };
   }
   if (name === "recommend_books" && typeof args?.interest === "string" && args.interest.trim()) {
-    return { type: "tool_call", functionName: name, args: { interest: args.interest.trim().slice(0, 120) } };
+    return { functionName: name, args: { interest: args.interest.trim().slice(0, 120) } };
   }
+  // Actions validate their own arguments, so a bad one can be explained to the reader.
+  if (isAction(name)) return { functionName: name, args: args && typeof args === "object" ? args : {} };
   throw new Error("Provider returned an unsupported tool call.");
 }
 
@@ -75,8 +82,8 @@ async function chatWithGemini(modelName, request) {
     })),
   });
   const { response } = await chat.sendMessage(prompt, { signal });
-  const call = response.functionCalls()?.[0];
-  if (call) return toToolCall(call.name, call.args);
+  const calls = response.functionCalls();
+  if (calls?.length) return toToolCalls(calls);
 
   const text = response.text();
   if (typeof text !== "string" || !text.trim()) throw new Error("Gemini returned an empty response.");
@@ -91,7 +98,7 @@ async function chatWithOpenAiCompatible({ provider, endpoint, key, model, extraH
     max_tokens: maxTokens,
     temperature: 0.3,
     stream: false,
-    ...(allowTools ? { tools: openAiTools, tool_choice: "auto", parallel_tool_calls: false } : {}),
+    ...(allowTools ? { tools: openAiTools, tool_choice: "auto" } : {}),
     ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
   };
 
@@ -101,15 +108,14 @@ async function chatWithOpenAiCompatible({ provider, endpoint, key, model, extraH
     signal,
   });
   const message = response.data?.choices?.[0]?.message;
-  const toolCall = message?.tool_calls?.[0];
-  if (toolCall) {
-    let args;
-    try {
-      args = JSON.parse(toolCall.function?.arguments || "{}");
-    } catch (_error) {
-      throw new Error(`${provider} returned malformed tool arguments.`);
-    }
-    return toToolCall(toolCall.function?.name, args);
+  if (message?.tool_calls?.length) {
+    return toToolCalls(message.tool_calls.map((toolCall) => {
+      try {
+        return { name: toolCall.function?.name, args: JSON.parse(toolCall.function?.arguments || "{}") };
+      } catch (_error) {
+        throw new Error(`${provider} returned malformed tool arguments.`);
+      }
+    }));
   }
   if (typeof message?.content !== "string" || !message.content.trim()) {
     throw new Error(`${provider} returned an empty response.`);
@@ -150,7 +156,7 @@ const providers = [
 
 /**
  * Run one model turn, failing over across configured providers in order.
- * Returns { type: "text", text } or { type: "tool_call", functionName, args }.
+ * Returns { type: "text", text } or { type: "tool_call", calls: [{ functionName, args }] }.
  *
  * @param {string} prompt
  * @param {Array<{sender: string, message: string}>} history stored chat messages

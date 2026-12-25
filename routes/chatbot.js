@@ -1,6 +1,7 @@
 const express = require("express");
 const crypto = require("node:crypto");
 const mongoose = require("mongoose");
+const { currentPreferences } = require("../helper/chatActions");
 const { runResearchAgent } = require("../helper/researchAgent");
 const { readArticleSelection, getArticleInsight } = require("../helper/articleInsights");
 const { readPage, loadPage } = require("../helper/pageContext");
@@ -32,13 +33,17 @@ router.post("/chat-stream", chatLimiter, async (req, res) => {
   const activeSessionId = sessionId || crypto.randomUUID();
   let storedMessages = [];
   let sessionExists = false;
+  let preferences;
   try {
-    const found = await User.findOne({ _id: userId, "sessions.sessionId": activeSessionId }, { "sessions.$": 1 }).lean();
+    const found = await User.findOne({ _id: userId, "sessions.sessionId": activeSessionId }, { "sessions.$": 1, preferences: 1 }).lean();
     if (found) {
       sessionExists = true;
       storedMessages = found.sessions[0].messages || [];
-    } else if (!(await User.exists({ _id: userId }))) {
-      return res.status(401).json({ error: "Authenticated user no longer exists." });
+      preferences = found.preferences;
+    } else {
+      const user = await User.findById(userId).select("preferences").lean();
+      if (!user) return res.status(401).json({ error: "Authenticated user no longer exists." });
+      preferences = user.preferences;
     }
   } catch (_error) {
     return res.status(500).json({ error: "Unable to load the conversation." });
@@ -71,6 +76,7 @@ router.post("/chat-stream", chatLimiter, async (req, res) => {
       userMessage,
       history: baseMessages.slice(-HISTORY_FOR_MODEL),
       page,
+      reader: { userId, preferences: currentPreferences(preferences) },
       pipeline,
       signal: controller.signal,
     });

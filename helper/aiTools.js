@@ -1,6 +1,8 @@
+const { ACTION_DEFINITIONS } = require("./chatActions");
+
 // Tool definitions shared by every provider. Keep the canonical JSON Schema here
 // and derive the provider-specific shapes from it so they cannot drift apart.
-const TOOL_DEFINITIONS = [
+const RESEARCH_DEFINITIONS = [
   {
     name: "research_news_topic",
     description:
@@ -32,6 +34,8 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
+const TOOL_DEFINITIONS = [...RESEARCH_DEFINITIONS, ...ACTION_DEFINITIONS];
+
 const openAiTools = TOOL_DEFINITIONS.map((tool) => ({
   type: "function",
   function: {
@@ -43,6 +47,8 @@ const openAiTools = TOOL_DEFINITIONS.map((tool) => ({
 const toGeminiSchema = (schema) => ({
   type: schema.type.toUpperCase(),
   ...(schema.description ? { description: schema.description } : {}),
+  ...(schema.enum ? { format: "enum", enum: schema.enum } : {}),
+  ...(schema.items ? { items: toGeminiSchema(schema.items) } : {}),
   ...(schema.properties
     ? { properties: Object.fromEntries(Object.entries(schema.properties).map(([key, value]) => [key, toGeminiSchema(value)])) }
     : {}),

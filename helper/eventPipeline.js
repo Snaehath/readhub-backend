@@ -36,6 +36,11 @@ class AgentEventPipeline {
     this.emit("tool_call", message, { tool, args });
   }
 
+  /** Something the page should do now, e.g. change a filter. */
+  action(message, action) {
+    this.emit("action", message, { action });
+  }
+
   toolResult(tool, message) {
     this.emit("tool_result", message, { tool });
   }

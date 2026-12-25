@@ -15,7 +15,7 @@ The Express API for ReadHub. It serves a live global news feed, retains saved US
 
 Admins can generate one-off reports in the app. `helper/reportWriter.js` turns the topic into search words and a country, searches GDELT, GNews and the saved US/India news together, lets the model drop off-topic matches, and writes from up to 6 readable sources. GDELT often refuses requests when busy, so it is retried for up to 70 seconds; if it stays busy, matching stories from the GDELT feeds cached in the last day are used instead. Each saved source records where it was found (`foundVia`). The report is an AI-written synthesis, not a replacement for publisher reporting, and includes links to source articles.
 
-News refresh and report generation are on demand; no scheduler is configured in this repository. When a US or India feed is read (including by the home page) or refreshed and the saved copy is more than 3 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Ordinary reads do not wait for it unless the copy is over 24 hours old, and then for at most 15 seconds. Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
+News refresh and report generation are on demand; no scheduler is configured in this repository. When a US or India feed is read (including by the home page) or refreshed and the saved copy is more than 4 hours old, the backend pulls new headlines (one run at a time, retried at most every 15 minutes after a failure). Ordinary reads do not wait for it unless the copy is over 24 hours old, and then for at most 15 seconds. Admins can still force a pull with `POST /api/news/fetch-categories/us|in`. The global feed refreshes in the background when read after 4 hours, and re-fetches from GDELT on Refresh when its cache is more than 2 minutes old. The backend retains a cron-secret-protected daily report endpoint for future automation, but nothing calls it while scheduling is disabled.
 
 ### Global news feed
 
@@ -77,11 +77,15 @@ Node.js, Express 5, MongoDB/Mongoose, Cheerio, Axios. Text generation fails over
 
 Text generation tries the Gemini models in `GEMINI_MODELS` (default `gemini-3.5-flash-lite,gemini-3.1-flash-lite`), then NVIDIA NIM when both `NVIDIA_API_KEY` and `NVIDIA_CHAT_MODEL` are set, and finally OpenRouter (`openrouter/free` by default). Google retires model IDs regularly; when a model returns 404, update `GEMINI_MODELS` rather than code. News research uses ranked keyword retrieval against saved articles.
 
-The chat assistant runs up to two tool rounds (news archive, book catalog), merges results into one evidence list with stable citation numbers, then answers without tools. Chat is limited to 30 messages and article analysis to 15 requests per user per 15 minutes; each user keeps at most 30 sessions of 60 messages.
+The chat assistant can search twice (news archive, book catalog) and carry out actions, up to four tool rounds in all. It merges results into one evidence list with stable citation numbers, then answers without tools. Chat is limited to 30 messages and article analysis to 15 requests per user per 15 minutes; each user keeps at most 30 sessions of 60 messages.
 
 Authentication uses a short-lived HttpOnly cookie. The frontend should call the backend through its `/api` proxy so the cookie remains first-party. In production, configure the frontend's server-side `BACKEND_API_URL`.
 
 State-changing requests are CSRF-checked by `Origin`. A request is accepted when its origin is in `FRONTEND_ORIGINS` (or the built-in production/localhost list), when it arrives through the frontend proxy with a matching `X-Forwarded-Host` (this covers preview deploys, LAN IPs, and other ports automatically), or, outside production, from any `localhost` port. Rejections are logged as `request_origin_rejected` with the origin, so a blocked custom domain is easy to diagnose.
+
+### Assistant actions
+
+`helper/chatActions.js` defines what the assistant can do for a reader: change news filters, browse books, open a page, switch theme, and save news language and regions. Arguments are validated there. Preferences are saved by the backend; every other action is sent to the browser as an `action` event on the chat stream and carried out by the frontend. Keep actions harmless and reversible, because the model also reads untrusted article text: nothing here deletes data or touches the account.
 
 ### Assistant page context
 
