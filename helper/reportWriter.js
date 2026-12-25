@@ -120,6 +120,15 @@ async function gatherSources(topic) {
   return [...readable, ...thin.slice(0, Math.max(0, 3 - readable.length))].slice(0, MAX_SOURCES);
 }
 
+/** Up to four plain-text takeaways, or undefined when the model gave none worth showing. */
+function cleanKeyPoints(values) {
+  const points = (Array.isArray(values) ? values : [])
+    .filter(isText)
+    .map((value) => value.replace(/\s*\[\d[\d,\s]*\]/g, "").replace(/[*_`#]/g, "").replace(/^\s*[-•]\s*/, "").trim())
+    .filter((value) => value.length > 0 && value.length <= 240);
+  return points.length >= 2 ? [...new Set(points)].slice(0, 4) : undefined;
+}
+
 /** Write a cited report from the given stories (loading any text not loaded yet). */
 async function writeReport(assignment, stories, { daily = false } = {}) {
   const persona = choosePersona(stories, { daily });
@@ -138,6 +147,7 @@ async function writeReport(assignment, stories, { daily = false } = {}) {
   return {
     title: generated.title.trim().slice(0, 180),
     summary: isText(generated.summary) ? generated.summary.trim().slice(0, 1200) : "",
+    keyPoints: cleanKeyPoints(generated.keyPoints),
     content: generated.content.trim().slice(0, 30000),
     researchData: JSON.stringify(sources).slice(0, 12000),
     authorName: persona.penName,
@@ -146,4 +156,4 @@ async function writeReport(assignment, stories, { daily = false } = {}) {
   };
 }
 
-module.exports = { gatherSources, writeReport, toSourceRecords, uniqueStories, cleanKeywords };
+module.exports = { gatherSources, writeReport, toSourceRecords, uniqueStories, cleanKeywords, cleanKeyPoints };

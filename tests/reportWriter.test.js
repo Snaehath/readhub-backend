@@ -1,11 +1,17 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { cleanKeywords, uniqueStories, toSourceRecords } = require("../helper/reportWriter");
+const { cleanKeywords, cleanKeyPoints, uniqueStories, toSourceRecords } = require("../helper/reportWriter");
 const { buildGdeltQuery, matchCachedStories, tidyGdeltTitle } = require("../helper/globalNews");
 
 test("cleanKeywords keeps only terms the news providers accept", () => {
   assert.deepEqual(cleanKeywords(['"stock market"', "RBI", "x", 5, "RBI", "rupee (INR)"]), ["stock market", "RBI", "rupee INR"]);
   assert.deepEqual(cleanKeywords("rupee"), []);
+});
+
+test("cleanKeyPoints returns plain takeaways and skips unusable ones", () => {
+  assert.deepEqual(cleanKeyPoints(["- **FDI** limit may rise to 49% [1].", "", 4, "Food inflation widened [2, 3]."]), ["FDI limit may rise to 49%.", "Food inflation widened."]);
+  assert.equal(cleanKeyPoints(["Only one."]), undefined);
+  assert.equal(cleanKeyPoints("text"), undefined);
 });
 
 test("buildGdeltQuery matches any keyword within one country and language", () => {

@@ -101,11 +101,13 @@ Write an original, source-grounded ReadHub article for the assignment ${JSON.str
 Editorial standards:
 - Headline: specific and informative (6–14 words). Lead with the development; no clickbait or unexplained acronyms. If the sources cover unrelated stories, frame it honestly as a briefing.
 - Summary: one or two concrete sentences on what happened and why readers should care; do not repeat the headline.
-- Body (Markdown): a short opening, descriptive "##" subheadings, short paragraphs, bullets only for comparable details. For one story cover what happened, why it matters, and what to watch. For distinct stories give each its own heading instead of forcing a connection.
-- Cite every important factual claim inline with the matching source number, e.g. [1] or [2]. Never add URLs, a bibliography, a byline, or numbers that are not in the sources.
+- Key points: 3 or 4 takeaways, one plain sentence each (under 25 words), most important first. No Markdown or citation numbers, and nothing the body does not support.
+- Body (Markdown), written to be scanned: open with one or two sentences of context and no heading, then 2-4 sections with short "##" headings (3-7 words). Keep paragraphs to 2-3 sentences and one idea each. Introduce every bullet list with a sentence, and use bullets only for comparable details; bold at most one key figure or name per paragraph. For one story cover what happened, why it matters, and what to watch. For distinct stories give each its own heading instead of forcing a connection.
+- Explain acronyms and specialist terms in a few words the first time they appear.
+- Cite every important factual claim inline with the matching source number, e.g. [1] or [2]. When consecutive sentences in a paragraph rest on the same source, cite it once, after the last of them. Never add URLs, a bibliography, a byline, or numbers that are not in the sources.
 - Separate reporting from analysis and name uncertainty. If evidence is thin, say what is unknown and stay brief. Aim for 250–450 words when the evidence supports it.
 
-Return only JSON: {"title": string, "summary": string, "content": string (Markdown)}.
+Return only JSON: {"title": string, "summary": string, "keyPoints": string[], "content": string (Markdown)}.
 ${JSON.stringify({ sources })}`;
 
 module.exports = {

@@ -17,6 +17,7 @@ const aiNewsSchema = new mongoose.Schema({
   },
   category: { type: String, default: "Investigation" },
   hashtags: [{ type: String }],
+  keyPoints: { type: [String], default: undefined }, // Takeaways shown above the report
   content: { type: String, required: true }, // The generated report
   researchData: { type: String }, // Raw scraped context
   sources: [{
